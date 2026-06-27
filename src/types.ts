@@ -1,17 +1,17 @@
 export interface WeatherData {
-  temperature: number; // in Celsius
-  windSpeed: number; // in m/s
-  windDirection: 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW'; // wind source
+  temperature: number;
+  windSpeed: number;
+  windDirection: 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW';
   precipitation: 'none' | 'rain' | 'snow' | 'sleet';
-  humidity: number; // percentage
-  pressure: number; // mm Hg
+  humidity: number;
+  pressure: number;
 }
 
 export interface WaterLevelState {
-  currentLevel: number; // relative to normal river level standard (в см от нуля гидропоста)
-  targetLevel: number; // for smooth animation transitions
-  isGesGatesOpen: boolean; // whether the Krasnoyarsk Hydroelectric Station spillway gates are open
-  gesDischargeRate: number; // water discharge rate in m³/s (e.g. 2000 to 12000)
+  currentLevel: number;
+  targetLevel: number;
+  isGesGatesOpen: boolean;
+  gesDischargeRate: number;
   levelsByBody: WaterLevelsByBody;
 }
 
@@ -20,10 +20,10 @@ export type WaterBodyId = 'river' | 'reservoir' | 'lakeBele' | 'lakeShira' | 'la
 export type WaterLevelsByBody = Record<WaterBodyId, number>;
 
 export interface IceState {
-  averageThickness: number; // average thickness in cm (0 to 150)
-  iceCoverage: number; // percentage of surface frozen (0 to 100)
-  iceType: 'none' | 'slush' | 'drift' | 'fast'; // шуга, дрейфующий лед, припай
-  crackRisk: 'low' | 'medium' | 'high'; // safety factor for walkers/fishers
+  averageThickness: number;
+  iceCoverage: number;
+  iceType: 'none' | 'slush' | 'drift' | 'fast';
+  crackRisk: 'low' | 'medium' | 'high';
 }
 
 export interface MonitoringStation {
@@ -31,12 +31,12 @@ export interface MonitoringStation {
   name: string;
   lat: number;
   lng: number;
-  currentLevel: number; // calculated water level at station in cm
+  currentLevel: number;
   trend: 'up' | 'down' | 'stable';
   isCritical: boolean;
   stationType: 'river' | 'reservoir' | 'tributary';
-  criticalLevelHigh: number; // Critical high level in cm
-  criticalLevelLow: number; // Critical low level in cm
+  criticalLevelHigh: number;
+  criticalLevelLow: number;
 }
 
 export type MapViewType = 'scheme' | 'satellite' | 'hybrid';
@@ -45,14 +45,13 @@ export interface MapLayerConfig {
   water: boolean;
   ice: boolean;
   weather: boolean;
-  shipping: boolean; // фарватер, судоходные знаки
-  stations: boolean; // гидропосты мониторинга
-  depth: boolean; // GEBCO/Рельеф дна
-  swamps: boolean; // болота (OSM natural=wetland)
-  glaciers: boolean; // ледники (OSM natural=glacier)
+  shipping: boolean;
+  stations: boolean;
+  depth: boolean;
+  swamps: boolean;
+  glaciers: boolean;
 }
 
-// Selectable color scheme for the water depth overlay.
 export type DepthPaletteId = 'classic' | 'navigator';
 
 export type NavigationMarkerType = 'start' | 'finish' | 'via' | 'graphNode';
@@ -91,11 +90,10 @@ export interface SurfaceSegment {
   to: [number, number];
   surface: SurfaceType;
   distanceKm: number;
-  // Enriched routing metadata (optional for backward compatibility).
   avgDepthM?: number;
-  dangerous?: boolean; // depth < 0.5 m
-  blocked?: boolean; // depth < 0.2 m (route forbidden)
-  hardSurface?: boolean; // shoal / flooded bank requiring blower
+  dangerous?: boolean;
+  blocked?: boolean;
+  hardSurface?: boolean;
   planingPossible?: boolean;
   riskScore?: number;
 }
@@ -107,8 +105,6 @@ export interface WaterRouteResult {
   segments: SurfaceSegment[];
 }
 
-// ---- Multi-mode routing, blower and boat profiles ----
-
 export type RouteMode = 'fast' | 'economy' | 'shortest' | 'safe';
 
 export type BlowerMode = 'off' | 'on';
@@ -116,23 +112,18 @@ export type BlowerMode = 'off' | 'on';
 export interface BlowerConfig {
   mode: BlowerMode;
   label: string;
-  kLoad: number; // extra fuel factor when blower (поддув) is on
-  allowHard: boolean; // whether hard surfaces (shoals/flooded banks) may be traversed
+  kLoad: number;
+  allowHard: boolean;
 }
 
 export interface BoatRoutingContext {
   fuelLitersPerKm: number;
   blower: BlowerConfig;
   minDepthM: number;
-  /** engineHp / 280 */
   speedFactor: number;
-  /** 1 / (1 + 0.4 × max(0, totalMass/referenceMass − 1)), см. boatProfiles.ts */
   loadSpeedFactor: number;
-  /** payloadKg / payloadKgMax */
   loadLevel: number;
-  /** tankLiters × 0.75 */
   fuelMassKg: number;
-  /** payloadKg + fuelMassKg */
   totalMassKg: number;
   payloadKg: number;
   payloadKgMin: number;
@@ -154,7 +145,7 @@ export interface BoatProfile {
   fuelLitersPerKmMax: number;
   payloadKgMin: number;
   payloadKgMax: number;
-  reserveRatio: number; // mandatory fuel reserve as a fraction of tank
+  reserveRatio: number;
   hasBlower: boolean;
   isPreset?: boolean;
 }
@@ -193,7 +184,6 @@ export interface MultiRouteComputation {
   weatherWindMps: number | null;
 }
 
-// A fully computed route for one mode, ready for display in a card.
 export interface ComputedRoute {
   mode: RouteMode;
   result: WaterRouteResult;
@@ -201,7 +191,6 @@ export interface ComputedRoute {
   warnings: RouteWarning[];
 }
 
-// A route persisted by the user (JSON / localStorage).
 export interface SavedRoute {
   id: string;
   name: string;

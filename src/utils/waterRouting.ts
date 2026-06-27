@@ -9,31 +9,18 @@ export interface WaterPointClassification {
 export interface AutomaticWaterRouteOptions {
   start: [number, number];
   end: [number, number];
-  // Real water test sampled from already-loaded OSM tile masks.
   isWater: (lat: number, lng: number) => boolean;
-  // Routing operates on the OSM pixel grid at this zoom.
   routingZoom: number;
-  // Optional surface label for a coordinate (display/color only, not passability).
   classifySurface?: (lat: number, lng: number) => SurfaceType;
-  // Optional centerline (subpath between A and B) used only to size the lateral corridor.
   corridorCenterline?: [number, number][];
-  // Grid coarseness in OSM pixels per A* cell.
   cellStepPx?: number;
-  // Max water cells the start/end may be snapped across to reach the nearest water pixel.
   snapRadiusPx?: number;
-  // Safety bound on explored cells.
   maxVisited?: number;
-  // Routing mode (changes edge cost: time / fuel / distance / risk).
   mode?: RouteMode;
-  // Blower configuration (changes passability of hard surfaces).
   blower?: BlowerConfig;
-  // Minimum depth (m) for passability — derived from boat draft / payload.
   minDepthM?: number;
-  // Engine power factor relative to reference 280 hp.
   speedFactor?: number;
-  // Mass/load speed factor (payload + fuel mass).
   loadSpeedFactor?: number;
-  // Local depth (meters) at a coordinate, used for cost + segment enrichment.
   sampleDepth?: (lat: number, lng: number) => number;
 }
 
@@ -514,8 +501,6 @@ function buildRouteResult(
   const minDepthM = options.minDepthM ?? 0.2;
   const geoSampleStepKm = Math.max(0.002, cellSizeKm / 4);
 
-  // One coordinate per A* cell — each segment is a single grid step, never a chord
-  // across land (unlike bresenham shortcuts that skipped dry cells).
   let coordinates = cellPathToCoordinates(cellPath, cellOf, cellToLatLng);
 
   coordinates = attachClickEndpoint(coordinates, [startLat, startLng], 'start', options.isWater, geoSampleStepKm);
@@ -585,7 +570,6 @@ function buildRouteResult(
   };
 }
 
-// Routes strictly across real water (OSM pixel mask) using A* over the tile pixel grid.
 export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): WaterRouteResult | null {
   const ctx = buildRouteGridContext(options);
   if (!ctx) {
@@ -599,8 +583,6 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
   return buildRouteResult(ctx, path.cellPath, path.cellOf);
 }
 
-// Builds several mode variants reusing the same water grid cache (much faster than
-// calling findAutomaticWaterRoute repeatedly from scratch).
 export function findAutomaticWaterRoutesBatch(
   options: AutomaticWaterRouteOptions,
   modes: RouteMode[],

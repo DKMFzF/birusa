@@ -29,7 +29,6 @@ function replaceTileUrl(z: number, x: number, y: number): string {
     .replace('{y}', String(y));
 }
 
-// Detects standard OpenStreetMap Mapnik water colors (kept in sync with HydroMap rendering).
 export function isOsmWater(r: number, g: number, b: number): boolean {
   if (b >= 200 && g >= 175 && r >= 130 && r <= 212) {
     if (b > r + 15 && g > r + 10 && b >= g - 15) {
@@ -75,8 +74,6 @@ async function loadImagePixels(url: string): Promise<Uint8ClampedArray | null> {
   });
 }
 
-// Tile cache holding boolean water masks decoded from OSM raster tiles.
-// Decoupled from the Leaflet viewport so routing can sample water anywhere along a corridor.
 export class WaterTileStore {
   private readonly tileMasks = new Map<string, Uint8Array>();
   private readonly loadingTiles = new Map<string, Promise<Uint8Array | null>>();
@@ -125,7 +122,6 @@ export class WaterTileStore {
     return this.tileMasks.get(key) ?? null;
   }
 
-  // Synchronous sampling against already-loaded tiles. Returns null when the tile is missing.
   sampleLoaded(lat: number, lng: number, zoom: number): boolean | null {
     if (Math.abs(lat) > 85.0511) {
       return null;
@@ -176,8 +172,6 @@ export class WaterTileStore {
   }
 }
 
-// Picks the highest routing zoom whose corridor bounding box stays within the tile budget,
-// so short routes get fine detail and long river routes stay performant.
 export function pickRoutingZoom(bounds: ViewportBounds, tileBudget = 64): number {
   for (let z = MAX_WATER_ZOOM; z >= MIN_WATER_ZOOM; z--) {
     const tiles = getTilesForBounds(bounds, z, tileBudget + 1);

@@ -18,7 +18,6 @@ export function persistSavedRoutes(routes: SavedRoute[]): void {
   try {
     localStorage.setItem(SAVED_ROUTES_STORAGE_KEY, JSON.stringify(routes));
   } catch (_err) {
-    // best effort
   }
 }
 

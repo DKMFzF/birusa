@@ -23,64 +23,28 @@ export const COMPETITION_BOAT_PRESET: BoatProfile = {
 export const BOAT_PROFILES_STORAGE_KEY = 'hydromap.boatProfiles.v1';
 export const SELECTED_BOAT_STORAGE_KEY = 'hydromap.selectedBoatId.v1';
 
-/** Плотность топлива для перевода литров в массу, кг/л */
 export const FUEL_DENSITY_KG_PER_L = 0.75;
-
-/** Доля падения скорости на каждые 100% превышения базовой массы над номиналом */
 export const LOAD_MASS_SPEED_COEFF = 0.4;
-
-/** Нижняя граница коэффициента скорости от перегруза */
 export const MIN_LOAD_SPEED_FACTOR = 0.55;
-
-/** Эталонный объём бака для поправки удельного расхода (л) */
 export const REFERENCE_TANK_LITERS = 370;
-
-/** Доп. расход топлива на каждые 100% отклонения объёма бака от эталона */
 export const FUEL_TANK_RATE_COEFF = 0.08;
 
-/**
- * Уровень загрузки экипажа и груза (0…1 при номинале, >1 при перегрузе).
- * loadLevel = payloadKg / payloadKgMax
- */
 export function computeLoadLevel(payloadKg: number, payloadKgMax: number): number {
   return Math.max(0, payloadKg) / Math.max(1, payloadKgMax);
 }
 
-/**
- * Масса топлива в полном баке на старте маршрута.
- * fuelMassKg = tankLiters × FUEL_DENSITY_KG_PER_L
- */
 export function computeFuelMassKg(tankLiters: number): number {
   return Math.max(0, tankLiters) * FUEL_DENSITY_KG_PER_L;
 }
 
-/**
- * Суммарная масса на старте: груз/экипаж + топливо в баке.
- * totalMassKg = payloadKg + fuelMassKg
- */
 export function computeTotalMassKg(payloadKg: number, tankLiters: number): number {
   return Math.max(0, payloadKg) + computeFuelMassKg(tankLiters);
 }
 
-/**
- * Базовая (номинальная) масса для соревновательной конфигурации:
- * минимальный груз + полный бак текущего объёма.
- * referenceMassKg = payloadKgMin + tankLiters × FUEL_DENSITY_KG_PER_L
- */
 export function computeReferenceMassKg(payloadKgMin: number, tankLiters: number): number {
   return Math.max(1, payloadKgMin) + computeFuelMassKg(tankLiters);
 }
 
-/**
- * Коэффициент скорости от суммарной массы (влияет на время в пути).
- *
- * massRatio = totalMassKg / referenceMassKg
- * loadSpeedFactor = 1 / (1 + LOAD_MASS_SPEED_COEFF × max(0, massRatio − 1))
- * ограничен диапазоном [MIN_LOAD_SPEED_FACTOR, 1]
- *
- * effectiveSpeedKmh = surfaceSpeed × engineFactor × loadSpeedFactor
- * timeHours = Σ distanceKm / max(5, effectiveSpeedKmh)
- */
 export function computeLoadSpeedFactor(
   payloadKg: number,
   payloadKgMin: number,
@@ -94,14 +58,6 @@ export function computeLoadSpeedFactor(
   return Math.max(MIN_LOAD_SPEED_FACTOR, Math.min(1, raw));
 }
 
-/**
- * Базовый удельный расход с учётом уровня загрузки и объёма бака.
- *
- * loadLevel = payloadKg / payloadKgMax
- * baseRate = fuelMin + (fuelMax − fuelMin) × min(1.5, loadLevel)
- * tankFactor = 1 + FUEL_TANK_RATE_COEFF × (tankLiters / REFERENCE_TANK_LITERS − 1)
- * fuelLitersPerKm = baseRate × tankFactor
- */
 export function getBoatFuelRate(boat: BoatProfile, payloadKg: number): number {
   const loadLevel = Math.min(1.5, computeLoadLevel(payloadKg, boat.payloadKgMax));
   const baseRate =
@@ -206,7 +162,6 @@ export function loadSelectedBoatId(boats: BoatProfile[]): string {
     const raw = localStorage.getItem(SELECTED_BOAT_STORAGE_KEY);
     if (raw && boats.some((b) => b.id === raw)) return raw;
   } catch (_err) {
-    // best effort
   }
   return DEFAULT_BOAT_ID;
 }
@@ -215,7 +170,6 @@ export function persistBoatProfiles(boats: BoatProfile[]): void {
   try {
     localStorage.setItem(BOAT_PROFILES_STORAGE_KEY, JSON.stringify(boats));
   } catch (_err) {
-    // best effort
   }
 }
 
@@ -223,7 +177,6 @@ export function persistSelectedBoatId(id: string): void {
   try {
     localStorage.setItem(SELECTED_BOAT_STORAGE_KEY, id);
   } catch (_err) {
-    // best effort
   }
 }
 

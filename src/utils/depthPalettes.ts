@@ -6,14 +6,11 @@ export interface DepthPaletteOption {
   id: DepthPaletteId;
   label: string;
   description: string;
-  // Legend stops shown in the UI (top-down, deepest first).
   legend: Array<{ color: string; label: string }>;
 }
 
-// Flat color used while panning/zooming or below the depth-render zoom threshold.
 export const FLAT_WATER_COLOR: Rgb = [37, 99, 235];
 
-// Depth (m) below which a section is considered dangerous, and below which it is forbidden.
 export const DANGEROUS_DEPTH_M = 0.5;
 export const FORBIDDEN_DEPTH_M = 0.2;
 
@@ -50,7 +47,6 @@ function blend(a: Rgb, b: Rgb, t: number): Rgb {
   ];
 }
 
-// Original smooth gradient kept as the "classic" palette.
 function classicColor(safeDepth: number): Rgb {
   const shoal: Rgb = [153, 233, 255];
   const blue: Rgb = [37, 99, 235];
@@ -64,13 +60,12 @@ function classicColor(safeDepth: number): Rgb {
   return blend(blue, deepBlue, Math.max(0, Math.min(1, (safeDepth - 8) / 12)));
 }
 
-// Discrete navigation bands: depth thresholds map to distinct danger-aware colors.
 function navigatorColor(safeDepth: number): Rgb {
-  if (safeDepth > 8) return [15, 43, 143]; // тёмно-синий
-  if (safeDepth >= 3) return [37, 99, 235]; // синий
-  if (safeDepth >= 1) return [56, 189, 248]; // голубой
-  if (safeDepth >= DANGEROUS_DEPTH_M) return [250, 204, 21]; // жёлтый
-  return [239, 68, 68]; // красный — опасный участок
+  if (safeDepth > 8) return [15, 43, 143];
+  if (safeDepth >= 3) return [37, 99, 235];
+  if (safeDepth >= 1) return [56, 189, 248];
+  if (safeDepth >= DANGEROUS_DEPTH_M) return [250, 204, 21];
+  return [239, 68, 68];
 }
 
 export function getDepthColor(

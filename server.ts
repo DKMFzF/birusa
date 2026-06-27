@@ -11,12 +11,10 @@ async function startServer() {
 
   app.use(express.json());
 
-  // 1. Health check route
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok", region: "Krasnoyarsk Krai" });
   });
 
-  // Serve static assets or mount Vite middleware depending on mode
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },

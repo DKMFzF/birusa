@@ -1,10 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  WaterLevelState, 
-  IceState, 
-  WeatherData, 
-  MapLayerConfig, 
-  MapViewType, 
+import {
+  WaterLevelState,
+  IceState,
+  WeatherData,
+  MapLayerConfig,
+  MapViewType,
   MonitoringStation,
   DepthPaletteId,
   SavedRoute,
@@ -13,13 +13,13 @@ import {
 import { DEPTH_PALETTES } from '../utils/depthPalettes';
 import { ROUTE_MODE_META } from '../utils/routeModes';
 import { createEmptyBoatProfile, getBoatFuelRate, computeTotalMassKg } from '../utils/boatProfiles';
-import { 
-  Layers, 
-  Sliders, 
-  MapPin, 
-  Waves, 
-  Snowflake, 
-  Thermometer, 
+import {
+  Layers,
+  Sliders,
+  MapPin,
+  Waves,
+  Snowflake,
+  Thermometer,
   TrendingUp,
   Route as RouteIcon,
   Palette,
@@ -110,7 +110,6 @@ export default function SearchSidebar({
   const BASE_SCENARIO_LEVEL = -400;
   const relativeWaterLevel = waterState.currentLevel - BASE_SCENARIO_LEVEL;
 
-  // Toggle checklist layers
   const toggleLayer = (layerKey: keyof MapLayerConfig) => {
     setLayers(prev => ({
       ...prev,
@@ -179,8 +178,8 @@ export default function SearchSidebar({
         <button
           onClick={() => setActiveTab('layers')}
           className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
-            activeTab === 'layers' 
-              ? 'border-blue-500 text-blue-600 bg-blue-50/20' 
+            activeTab === 'layers'
+              ? 'border-blue-500 text-blue-600 bg-blue-50/20'
               : 'border-transparent text-slate-400 hover:text-slate-600'
           }`}
         >
@@ -189,8 +188,8 @@ export default function SearchSidebar({
         <button
           onClick={() => setActiveTab('settings')}
           className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
-            activeTab === 'settings' 
-              ? 'border-blue-500 text-blue-600 bg-blue-50/20' 
+            activeTab === 'settings'
+              ? 'border-blue-500 text-blue-600 bg-blue-50/20'
               : 'border-transparent text-slate-400 hover:text-slate-600'
           }`}
         >
@@ -227,14 +226,11 @@ export default function SearchSidebar({
         )}
       </div>
 
-      {/* 3. SCROLLABLE CONTENTS AREA */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 text-left bg-white">
 
-        {/* TAB 2: ACTIVE LAYERS & MAP SETTINGS */}
         {activeTab === 'layers' && (
           <div className="space-y-4">
-            
-            {/* Map Type toggle (OSM / Satellite / Hybrid) */}
+
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Реальная подложка карты</div>
               <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
@@ -243,8 +239,8 @@ export default function SearchSidebar({
                     key={type}
                     onClick={() => setViewType(type)}
                     className={`py-1.5 text-center rounded-lg text-xs font-bold transition-all ${
-                      viewType === type 
-                        ? 'bg-white text-blue-600 shadow-sm' 
+                      viewType === type
+                        ? 'bg-white text-blue-600 shadow-sm'
                         : 'text-slate-500 hover:text-slate-700'
                     }`}
                   >
@@ -257,15 +253,14 @@ export default function SearchSidebar({
               </p>
             </div>
 
-            {/* Checklist Layers */}
             <div className="space-y-2.5">
               <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Интерактивные Слои</div>
-              
+
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-100 space-y-3">
                 <label className="flex items-center gap-3 cursor-pointer group">
-                  <input 
-                    type="checkbox" 
-                    checked={layers.water} 
+                  <input
+                    type="checkbox"
+                    checked={layers.water}
                     onChange={() => toggleLayer('water')}
                     className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
                   />
@@ -278,9 +273,9 @@ export default function SearchSidebar({
                 </label>
 
                 <label className="flex items-center gap-3 cursor-pointer group">
-                  <input 
-                    type="checkbox" 
-                    checked={layers.ice} 
+                  <input
+                    type="checkbox"
+                    checked={layers.ice}
                     onChange={() => toggleLayer('ice')}
                     className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
                   />
@@ -293,9 +288,9 @@ export default function SearchSidebar({
                 </label>
 
                 <label className="flex items-center gap-3 cursor-pointer group">
-                  <input 
-                    type="checkbox" 
-                    checked={layers.shipping} 
+                  <input
+                    type="checkbox"
+                    checked={layers.shipping}
                     onChange={() => toggleLayer('shipping')}
                     className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
                   />
@@ -340,7 +335,6 @@ export default function SearchSidebar({
               </div>
             </div>
 
-            {/* Depth palette selector */}
             <div className="space-y-2">
               <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide flex items-center gap-1">
                 <Palette size={13} /> Расцветка глубины
@@ -386,7 +380,6 @@ export default function SearchSidebar({
           </div>
         )}
 
-        {/* TAB: BOAT PROFILES */}
         {activeTab === 'boats' && selectedBoat && (
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -557,7 +550,6 @@ export default function SearchSidebar({
           </div>
         )}
 
-        {/* TAB: SAVED ROUTES */}
         {activeTab === 'savedRoutes' && (
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -652,14 +644,12 @@ export default function SearchSidebar({
           </div>
         )}
 
-        {/* TAB 3: MANUAL ADJUSTMENT SLIDERS */}
         {activeTab === 'settings' && (
           <div className="space-y-4">
             <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide">
               Ручное управление параметрами:
             </div>
 
-            {/* Slider 1: Water Level (Ручной переключатель уровня воды) */}
             <div className="space-y-1.5 p-3.5 bg-slate-50 border border-slate-100 rounded-xl">
               <div className="flex justify-between items-center text-xs">
                 <span className="font-bold text-slate-700 flex items-center gap-1">
@@ -669,7 +659,7 @@ export default function SearchSidebar({
                   {relativeWaterLevel > 0 ? `+${relativeWaterLevel}` : relativeWaterLevel} см
                 </span>
               </div>
-              <input 
+              <input
                 type="range"
                 min="-900"
                 max="600"
@@ -696,7 +686,6 @@ export default function SearchSidebar({
                 <span>+1000 см</span>
               </div>
 
-              {/* Dynamic feedback indicator for Flooding or Shallows */}
               <div className="mt-2.5 pt-2 border-t border-slate-150 text-[11px] leading-relaxed">
                 {waterState.currentLevel > BASE_SCENARIO_LEVEL ? (
                   <div className="text-blue-600 font-medium flex items-start gap-1">
@@ -723,7 +712,6 @@ export default function SearchSidebar({
               </div>
             </div>
 
-            {/* Slider 2: Krasnoyarsk GES Spillway and Discharge */}
             <div className="space-y-1.5 p-3.5 bg-slate-50 border border-slate-100 rounded-xl">
               <div className="flex justify-between items-center text-xs">
                 <span className="font-bold text-slate-700 flex items-center gap-1">
@@ -733,7 +721,7 @@ export default function SearchSidebar({
                   {waterState.gesDischargeRate} м³/с
                 </span>
               </div>
-              <input 
+              <input
                 type="range"
                 min="1500"
                 max="12000"
@@ -741,10 +729,10 @@ export default function SearchSidebar({
                 value={waterState.gesDischargeRate}
                 onChange={(e) => {
                   const rate = parseInt(e.target.value);
-                  setWaterState(prev => ({ 
-                    ...prev, 
+                  setWaterState(prev => ({
+                    ...prev,
                     gesDischargeRate: rate,
-                    // If discharge is over 6000 m3/s, open the spillway gates
+
                     isGesGatesOpen: rate >= 6000
                   }));
                 }}
@@ -754,17 +742,16 @@ export default function SearchSidebar({
                 <span>1500 м³/с (Санитарный)</span>
                 <span>12000 м³/с (Экстремальный)</span>
               </div>
-              
-              {/* Checkbox for Spillway open */}
+
               <div className="mt-3 pt-2 border-t border-slate-200/50 flex items-center justify-between">
                 <span className="text-[11px] text-slate-500 font-medium">Водосбросные затворы ГЭС открыты</span>
-                <input 
+                <input
                   type="checkbox"
                   checked={waterState.isGesGatesOpen}
                   onChange={(e) => {
                     const isOpen = e.target.checked;
-                    setWaterState(prev => ({ 
-                      ...prev, 
+                    setWaterState(prev => ({
+                      ...prev,
                       isGesGatesOpen: isOpen,
                       gesDischargeRate: isOpen ? Math.max(prev.gesDischargeRate, 6500) : Math.min(prev.gesDischargeRate, 4000)
                     }));
@@ -774,7 +761,6 @@ export default function SearchSidebar({
               </div>
             </div>
 
-            {/* Slider 3: Ice thickness */}
             <div className="space-y-1.5 p-3.5 bg-slate-50 border border-slate-100 rounded-xl">
               <div className="flex justify-between items-center text-xs">
                 <span className="font-bold text-slate-700 flex items-center gap-1">
@@ -782,15 +768,15 @@ export default function SearchSidebar({
                 </span>
                 <span className="font-bold font-mono text-sky-500">{iceState.averageThickness} см</span>
               </div>
-              <input 
+              <input
                 type="range"
                 min="0"
                 max="150"
                 value={iceState.averageThickness}
                 onChange={(e) => {
                   const val = parseInt(e.target.value);
-                  setIceState(prev => ({ 
-                    ...prev, 
+                  setIceState(prev => ({
+                    ...prev,
                     averageThickness: val,
                     iceCoverage: val === 0 ? 0 : val > 40 ? 95 : 50,
                     iceType: val === 0 ? 'none' : val < 15 ? 'slush' : val < 50 ? 'drift' : 'fast'
@@ -804,7 +790,6 @@ export default function SearchSidebar({
               </div>
             </div>
 
-            {/* Slider 4: Temperature */}
             <div className="space-y-1.5 p-3.5 bg-slate-50 border border-slate-100 rounded-xl">
               <div className="flex justify-between items-center text-xs">
                 <span className="font-bold text-slate-700 flex items-center gap-1">
@@ -814,7 +799,7 @@ export default function SearchSidebar({
                   {weather.temperature > 0 ? `+${weather.temperature}` : weather.temperature}°C
                 </span>
               </div>
-              <input 
+              <input
                 type="range"
                 min="-50"
                 max="40"
@@ -831,37 +816,36 @@ export default function SearchSidebar({
         )}
       </div>
 
-      {/* 4. DETAILS FOOTER FOR SELECTED MONITORING STATION */}
       {selectedStation && (
         <div className="p-4 bg-slate-50 border-t border-slate-200 text-left relative transition-all">
-          <button 
+          <button
             onClick={() => onStationSelect(null)}
             className="absolute top-3.5 right-3 text-slate-400 hover:text-slate-600"
           >
             <XCircle size={18} />
           </button>
-          
+
           <div className="flex items-center gap-2 mb-2">
             <MapPin className="text-rose-500 shrink-0" size={16} />
             <span className="font-extrabold text-sm text-slate-800 leading-tight">
               {selectedStation.name}
             </span>
           </div>
-          
+
           <div className="grid grid-cols-2 gap-3 text-xs bg-white p-3 rounded-xl border border-slate-100 shadow-sm">
             <div>
               <div className="text-[10px] text-slate-400 uppercase font-semibold">Уровень воды</div>
               <div className={`text-base font-extrabold font-mono ${
-                selectedStation.currentLevel >= selectedStation.criticalLevelHigh 
-                  ? 'text-rose-500' 
-                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow 
-                    ? 'text-amber-500' 
+                selectedStation.currentLevel >= selectedStation.criticalLevelHigh
+                  ? 'text-rose-500'
+                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow
+                    ? 'text-amber-500'
                     : 'text-emerald-500'
               }`}>
                 {selectedStation.currentLevel > 0 ? `+${selectedStation.currentLevel}` : selectedStation.currentLevel} см
               </div>
             </div>
-            
+
             <div>
               <div className="text-[10px] text-slate-400 uppercase font-semibold">Станция мониторинга</div>
               <div className="text-xs font-bold text-slate-700">
@@ -872,16 +856,16 @@ export default function SearchSidebar({
             <div>
               <div className="text-[10px] text-slate-400 uppercase font-semibold">Статус угрозы</div>
               <div className={`text-xs font-bold ${
-                selectedStation.currentLevel >= selectedStation.criticalLevelHigh 
-                  ? 'text-rose-600 animate-pulse' 
-                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow 
-                    ? 'text-amber-600' 
+                selectedStation.currentLevel >= selectedStation.criticalLevelHigh
+                  ? 'text-rose-600 animate-pulse'
+                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow
+                    ? 'text-amber-600'
                     : 'text-emerald-600'
               }`}>
-                {selectedStation.currentLevel >= selectedStation.criticalLevelHigh 
-                  ? '⚠️ Опасный паводок!' 
-                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow 
-                    ? '⛔ Критический спад!' 
+                {selectedStation.currentLevel >= selectedStation.criticalLevelHigh
+                  ? '⚠️ Опасный паводок!'
+                  : selectedStation.currentLevel <= selectedStation.criticalLevelLow
+                    ? '⛔ Критический спад!'
                     : '✅ Стабильный'}
               </div>
             </div>

@@ -229,7 +229,6 @@ export class DemTileStore {
           onTileLoaded(normalized);
         })
         .catch(() => {
-          // Keep prefetch best-effort.
         });
     }
   }

@@ -1,24 +1,24 @@
 
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { 
-  WaterLevelState, 
+import {
+  WaterLevelState,
   WaterLevelsByBody,
   WaterBodyId,
-  IceState, 
-  WeatherData, 
-  MonitoringStation, 
-  MapLayerConfig, 
+  IceState,
+  WeatherData,
+  MonitoringStation,
+  MapLayerConfig,
   MapViewType,
   NavigationMarker,
   NavigationMarkerType,
   SurfaceType,
   WaterRouteResult
 } from '../types';
-import { 
-  Maximize2, 
-  Minimize2, 
-  Compass, 
-  Layers, 
+import {
+  Maximize2,
+  Minimize2,
+  Compass,
+  Layers,
   Sliders,
   Activity,
   Wind,
@@ -80,9 +80,8 @@ interface HydroMapProps {
   onToggleSidebar?: () => void;
 }
 
-// Coordinates of flooding polygons near Yenisey River in Krasnoyarsk
 const TATYSHEV_ISLAND_COORDS: [number, number][] = [
-  [56.023, 92.905], [56.035, 92.935], [56.042, 92.965], [56.035, 92.985], 
+  [56.023, 92.905], [56.035, 92.935], [56.042, 92.965], [56.035, 92.985],
   [56.015, 92.955], [56.010, 92.925], [56.018, 92.905]
 ];
 
@@ -96,9 +95,8 @@ const LOWER_YENISEY_FLOODPLAIN: [number, number][] = [
   [58.48, 92.29], [58.44, 92.24], [58.42, 92.18]
 ];
 
-// New Floodable areas (excess water zones)
 const LEFT_BANK_EMBANKMENT_COORDS: [number, number][] = [
-  [56.009, 92.868], [56.012, 92.880], [56.014, 92.890], [56.017, 92.885], 
+  [56.009, 92.868], [56.012, 92.880], [56.014, 92.890], [56.017, 92.885],
   [56.014, 92.872], [56.010, 92.865]
 ];
 
@@ -114,7 +112,6 @@ const KUBEKOVO_COORDS: [number, number][] = [
   [56.138, 93.178], [56.152, 93.202], [56.148, 93.212], [56.132, 93.188]
 ];
 
-// Real known shoals (shallows / sandbanks / перекаты / мели) of the Yenisey from navigation charts
 const REAL_SHALLOWS = [
   {
     id: 'ladeyskaya',
@@ -124,7 +121,7 @@ const REAL_SHALLOWS = [
       [56.041, 92.965], [56.046, 92.978], [56.044, 92.988], [56.037, 92.972]
     ] as [number, number][],
     description: 'Опасное скалистое мелководье в черте Красноярска. При снижении уровня воды косы обнажаются, затрудняя судоходство и сужая фарватер.',
-    criticalLevel: 120 // starts appearing at this waterLevel
+    criticalLevel: 120
   },
   {
     id: 'posadskaya',
@@ -178,9 +175,8 @@ const REAL_SHALLOWS = [
   }
 ];
 
-// Smooth centerline coordinates of the Krasnoyarsk Reservoir (Sayan waterbody)
 const RESERVOIR_COURSE: [number, number][] = [
-  [53.9000, 91.5000], // Abakan / start of reservoir
+  [53.9000, 91.5000],
   [54.1000, 91.4000],
   [54.2500, 91.5500],
   [54.4000, 91.7000],
@@ -191,110 +187,108 @@ const RESERVOIR_COURSE: [number, number][] = [
   [55.5000, 92.0000],
   [55.7000, 92.1500],
   [55.8500, 92.1000],
-  [55.9341, 92.2923]  // Krasnoyarsk GES (confluence point)
+  [55.9341, 92.2923]
 ];
 
-// High-fidelity centerline coordinates of the Yenisey River in Krasnoyarsk Krai
 const YENISEY_RIVER_COURSE: [number, number][] = [
-  [55.9341, 92.2923], // Krasnoyarsk GES (243m elevation)
+  [55.9341, 92.2923],
   [55.9385, 92.3020],
   [55.9430, 92.3150],
   [55.9520, 92.3250],
   [55.9575, 92.3450],
-  [55.9597, 92.3688], // Divnogorsk
+  [55.9597, 92.3688],
   [55.9620, 92.3850],
   [55.9580, 92.4050],
   [55.9510, 92.4250],
   [55.9430, 92.4450],
-  [55.9416, 92.4764], // Ust-Mana
+  [55.9416, 92.4764],
   [55.9460, 92.5100],
   [55.9520, 92.5350],
-  [55.9580, 92.5600], // Ovsyanka
-  [55.9650, 92.6100], // Sliznevo
+  [55.9580, 92.5600],
+  [55.9650, 92.6100],
   [55.9720, 92.6350],
-  [55.9810, 92.6700], // Laletino
-  [55.9880, 92.7150], // Borodino
-  [55.9920, 92.7480], // Udachny
+  [55.9810, 92.6700],
+  [55.9880, 92.7150],
+  [55.9920, 92.7480],
   [55.9960, 92.7750],
-  [56.0010, 92.7950], // Gremyachiy Log
-  [56.0035, 92.8180], // Railway Bridge
+  [56.0010, 92.7950],
+  [56.0035, 92.8180],
   [56.0050, 92.8400],
-  [56.0084, 92.8680], // Kommunalny Bridge
-  [56.0100, 92.8900], // Recreation Island
-  [56.0150, 92.9150], // Tatyshev South
-  [56.0272, 92.9430], // Oktyabrsky Bridge
-  [56.0380, 92.9700], // Tatyshev North
-  [56.0420, 92.9950], // Korshunovo
+  [56.0084, 92.8680],
+  [56.0100, 92.8900],
+  [56.0150, 92.9150],
+  [56.0272, 92.9430],
+  [56.0380, 92.9700],
+  [56.0420, 92.9950],
   [56.0350, 93.0400],
-  [56.0320, 93.1120], // Berezovka
+  [56.0320, 93.1120],
   [56.0500, 93.1400],
   [56.0950, 93.1600],
-  [56.1420, 93.1850], // Kubekovo
+  [56.1420, 93.1850],
   [56.1800, 93.2400],
   [56.2100, 93.3100],
   [56.2400, 93.4300],
   [56.2800, 93.5200],
-  [56.3200, 93.6300], // Barabanovo
+  [56.3200, 93.6300],
   [56.3600, 93.6800],
-  [56.4170, 93.7020], // Atamanovo
+  [56.4170, 93.7020],
   [56.4500, 93.6800],
-  [56.4850, 93.6300], // Kononovo
+  [56.4850, 93.6300],
   [56.5400, 93.5700],
   [56.5900, 93.5200],
   [56.6800, 93.4700],
-  [56.7800, 93.4100], // Pavlovshchina
+  [56.7800, 93.4100],
   [56.9100, 93.3500],
   [57.0500, 93.3000],
   [57.1500, 93.2200],
   [57.2500, 93.1500],
   [57.3800, 93.0600],
-  [57.4840, 93.0040], // Kazachinsky Porog
+  [57.4840, 93.0040],
   [57.6200, 93.0300],
   [57.8000, 93.1000],
   [57.9500, 93.0800],
-  [58.1150, 92.9900], // Strelka (Angara confluence)
+  [58.1150, 92.9900],
   [58.2000, 92.8000],
   [58.2800, 92.6000],
   [58.3600, 92.4000],
-  [58.4520, 92.1830]  // Yeniseysk
+  [58.4520, 92.1830]
 ];
 
-// Catmull-Rom Spline Interpolation to smooth path curves and fully match physical geometry
 function interpolateCatmullRom(points: [number, number][], segmentsPerLink = 12): [number, number][] {
   if (points.length < 2) return points;
-  
+
   const p = [points[0], ...points, points[points.length - 1]];
   const result: [number, number][] = [];
-  
+
   for (let i = 1; i < p.length - 2; i++) {
     const p0 = p[i - 1];
     const p1 = p[i];
     const p2 = p[i + 1];
     const p3 = p[i + 2];
-    
+
     for (let j = 0; j < segmentsPerLink; j++) {
       const t = j / segmentsPerLink;
       const t2 = t * t;
       const t3 = t2 * t;
-      
+
       const lat = 0.5 * (
         (2 * p1[0]) +
         (-p0[0] + p2[0]) * t +
         (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
         (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
       );
-      
+
       const lng = 0.5 * (
         (2 * p1[1]) +
         (-p0[1] + p2[1]) * t +
         (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
         (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
       );
-      
+
       result.push([lat, lng]);
     }
   }
-  
+
   result.push(points[points.length - 1]);
   return result;
 }
@@ -326,8 +320,7 @@ const MARKERS_STORAGE_KEY = 'hydromap.navigationMarkers.v1';
 const LAST_ROUTE_STORAGE_KEY = 'hydromap.lastRoute.v1';
 const ROUTE_TILE_BUDGET = 80;
 const ROUTE_REBUILD_DEBOUNCE_MS = 220;
-// Assumed navigable depth (m) for cells covered by the rendered OSM water mask but not
-// resolved by the analytic depth model, so such open water stays passable for routing.
+
 const OSM_WATER_FALLBACK_DEPTH_M = 3;
 
 const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
@@ -455,10 +448,8 @@ function getDistanceToNamedLake(lat: number, lng: number): { id: 'lakeBele' | 'l
   return null;
 }
 
-// Detects standard OpenStreetMap Mapnik water colors and OpenTopoMap water colors
 function isOsmWater(r: number, g: number, b: number): boolean {
-  // OSM water: rgb(170, 211, 223), OpenTopoMap water: rgb(179, 212, 240) / rgb(158, 202, 225)
-  // B is dominant channel, with G close behind, and R significantly lower
+
   if (b >= 200 && g >= 175 && r >= 130 && r <= 212) {
     if (b > r + 15 && g > r + 10 && b >= g - 15) {
       return true;
@@ -467,7 +458,6 @@ function isOsmWater(r: number, g: number, b: number): boolean {
   return false;
 }
 
-// Helper to convert tile coordinates to lat/lng
 function tileToLatLng(x: number, y: number, z: number): { lat: number; lng: number } {
   const n = Math.pow(2, z);
   const lng = (x / n) * 360 - 180;
@@ -479,7 +469,7 @@ function tileToLatLng(x: number, y: number, z: number): { lat: number; lng: numb
 function getClosestSegmentDistanceFast(
   lat: number,
   lng: number,
-  activeSegments: [number, number, number, number, number][] // [y1, x1, y2, x2, i]
+  activeSegments: [number, number, number, number, number][]
 ) {
   let minSegDist = Infinity;
   let closestSegmentIndex = 0;
@@ -510,7 +500,7 @@ function getStaticLandElevationFast(
   levelsByBody: WaterLevelsByBody
 ): { groundElevation: number; rivResult: any; resResult: any } {
   const normalizedLevels = normalizeLevelsByBody(levelsByBody);
-  // 1. Distance to reservoir
+
   let resResult = { distance: 999, segmentIndex: 0, t: 0 };
   let reservoirWidth = 0.05;
   const reservoirLevelChange = (normalizedLevels.reservoir - NORMAL_GAUGE_LEVEL) / 150;
@@ -524,7 +514,6 @@ function getStaticLandElevationFast(
     resDistFromShore = Math.max(0, resResult.distance - reservoirWidth);
   }
 
-  // 2. Distance to river
   let rivResult = { distance: 999, segmentIndex: 0, t: 0 };
   let baseRivWidth = 0.005;
   let riverWaterSurface = 120;
@@ -539,7 +528,6 @@ function getStaticLandElevationFast(
     rivDistFromShore = Math.max(0, rivResult.distance - baseRivWidth);
   }
 
-  // Determine closest main water body at base level
   let minDistFromShore = rivDistFromShore;
   let shoreWaterSurface = riverWaterSurface;
 
@@ -548,12 +536,10 @@ function getStaticLandElevationFast(
     shoreWaterSurface = reservoirWaterSurface;
   }
 
-  // 3. Distance to region-specific lakes (Bele, Shira, Tagarskoye)
   let nearLake = false;
   let lakeSurface = 140;
   let lakeDist = 999;
 
-  // Lake Tagarskoye
   const dLatT = lat - 53.59;
   const dLngT = lng - 92.25;
   const distT = Math.sqrt(dLatT * dLatT + dLngT * dLngT);
@@ -563,7 +549,6 @@ function getStaticLandElevationFast(
     lakeDist = Math.max(0, distT - 0.012);
   }
 
-  // Lake Shira
   const dLatS = lat - 54.49;
   const dLngS = lng - 90.21;
   const distS = Math.sqrt(dLatS * dLatS + dLngS * dLngS);
@@ -573,7 +558,6 @@ function getStaticLandElevationFast(
     lakeDist = Math.max(0, distS - 0.02);
   }
 
-  // Lake Bele
   const dLatB1 = lat - 54.66;
   const dLngB1 = lng - 90.10;
   const distB1 = Math.sqrt(dLatB1 * dLatB1 + dLngB1 * dLngB1);
@@ -592,10 +576,8 @@ function getStaticLandElevationFast(
     shoreWaterSurface = lakeSurface;
   }
 
-  // Calculate raw regional terrain elevation baseline
   let rawTerrainHeight = 140;
 
-  // Mountainous zones
   if (lng > 92.7 && lat < 56.1) {
     const dLat = lat - 55.9;
     const dLng = lng - 92.95;
@@ -659,7 +641,6 @@ function getWaterSurfaceElevationFast(
   return context.floodSurfaceElevation;
 }
 
-// Custom tile layer for pixel-perfect morphological flooding
 const WaterOverlayClass = L.TileLayer.extend({
   createTile: function(coords: L.Coords, done: L.DoneCallback) {
     const tile = document.createElement('canvas');
@@ -1171,98 +1152,91 @@ const WaterOverlayClass = L.TileLayer.extend({
   }
 });
 
-// continuous physical width model for the reservoir
 function getInterpolatedReservoirWidth(progress: number, currentWaterLevel: number): number {
   let baseWidth = 0.04;
   if (progress <= 0.3) {
-    baseWidth = 0.02 + progress * 0.05; // 0.02 -> 0.035
+    baseWidth = 0.02 + progress * 0.05;
   } else if (progress <= 0.8) {
     const t = (progress - 0.3) / 0.5;
-    baseWidth = 0.035 + t * 0.025; // 0.035 -> 0.06
+    baseWidth = 0.035 + t * 0.025;
   } else {
     const t = (progress - 0.8) / 0.2;
-    baseWidth = 0.06 + t * 0.02; // 0.06 -> 0.08 near GES
+    baseWidth = 0.06 + t * 0.02;
   }
   const levelChange = (currentWaterLevel - 120) / 150;
   return baseWidth + levelChange * 0.008;
 }
 
-// continuous physical depth model for the reservoir
 function getInterpolatedReservoirDepth(progress: number): number {
-  // Upper reservoir (Abakan / Shushenskoye end) is shallower: 5 - 30m
-  // Middle reservoir (Daurskoye) is 30 - 60m
-  // Lower reservoir (near the GES Dam) is 60 - 105m
+
   if (progress <= 0.3) {
     const t = progress / 0.3;
-    return 5.0 + t * 25.0; // 5m -> 30m
+    return 5.0 + t * 25.0;
   } else if (progress <= 0.7) {
     const t = (progress - 0.3) / 0.4;
-    return 30.0 + t * 30.0; // 30m -> 60m
+    return 30.0 + t * 30.0;
   } else {
     const t = (progress - 0.7) / 0.3;
-    return 60.0 + t * 45.0; // 60m -> 105m
+    return 60.0 + t * 45.0;
   }
 }
 
-// continuous physical width model for the Yenisey riverbed (in degrees)
 function getInterpolatedRiverWidth(progress: number): number {
   if (progress <= 0.03) {
-    // GES to Divnogorsk
+
     return 0.004 + (progress / 0.03) * 0.001;
   } else if (progress <= 0.12) {
-    // Divnogorsk to Krasnoyarsk city
+
     const t = (progress - 0.03) / 0.09;
-    return 0.005 + t * 0.007; // 0.005 -> 0.012
+    return 0.005 + t * 0.007;
   } else if (progress <= 0.35) {
-    // Krasnoyarsk to mid stream
+
     const t = (progress - 0.12) / 0.23;
-    return 0.012 + t * 0.004; // 0.012 -> 0.016
+    return 0.012 + t * 0.004;
   } else if (progress <= 0.65) {
-    // Mid stream to below Angara confluence (Strelka)
+
     const t = (progress - 0.35) / 0.30;
-    return 0.016 + t * 0.019; // 0.016 -> 0.035
+    return 0.016 + t * 0.019;
   } else {
-    // Strelka to Yeniseysk
+
     const t = (progress - 0.65) / 0.35;
-    return 0.035 - t * 0.007; // 0.035 -> 0.028
+    return 0.035 - t * 0.007;
   }
 }
 
-// continuous physical depth model for the Yenisey riverbed (authentic navigation data)
 function getInterpolatedRiverDepth(progress: number): number {
-  // Progress along Yenisey (0 = Krasnoyarsk GES tailwater, 1 = Yeniseysk)
+
   if (progress <= 0.05) {
-    // Divnogorsk / GES Tailwater: very deep rocky channel
+
     const t = progress / 0.05;
-    return 12.0 - t * 3.5; // 12.0m -> 8.5m
+    return 12.0 - t * 3.5;
   } else if (progress <= 0.15) {
-    // Krasnoyarsk City limits: dredged fairway
+
     const t = (progress - 0.05) / 0.10;
-    return 8.5 - t * 2.5; // 8.5m -> 6.0m
+    return 8.5 - t * 2.5;
   } else if (progress <= 0.35) {
-    // Krasnoyarsk to near Kazachinskoye
+
     const t = (progress - 0.15) / 0.20;
-    return 6.0 + t * 3.0; // 6.0m -> 9.0m
+    return 6.0 + t * 3.0;
   } else if (progress <= 0.41) {
-    // Kazachinsky Porog area (critical rocky section)
+
     const t = (progress - 0.35) / 0.06;
     const isPorogCenter = Math.abs(progress - 0.38) < 0.015;
     if (isPorogCenter) {
-      return 3.5; // Rocky sill minimum depth in the channel
+      return 3.5;
     }
-    return 9.0 - t * 4.0; // 9.0m down towards 5.0m
+    return 9.0 - t * 4.0;
   } else if (progress <= 0.60) {
-    // Below Porog to Angara confluence (Strelka)
+
     const t = (progress - 0.41) / 0.19;
-    return 7.0 + t * 5.0; // 7.0m -> 12.0m
+    return 7.0 + t * 5.0;
   } else {
-    // Lower Yenisey after Angara confluence: massive deep water river
+
     const t = (progress - 0.60) / 0.40;
-    return 12.0 + t * 10.0; // 12.0m -> 22.0m
+    return 12.0 + t * 10.0;
   }
 }
 
-// continuous human segment labeling
 function getRiverSegmentName(progress: number): string {
   if (progress <= 0.03) return 'Енисей (Приплотинный участок)';
   if (progress <= 0.06) return 'Река Енисей (Район Дивногорска)';
@@ -1272,10 +1246,9 @@ function getRiverSegmentName(progress: number): string {
   return 'Река Енисей (Нижнее течение, у Енисейска)';
 }
 
-// Mathematical 2D point-to-line segment distance helper
 function getDistanceToSegment(p: [number, number], a: [number, number], b: [number, number]) {
-  const x = p[1]; // longitude
-  const y = p[0]; // latitude
+  const x = p[1];
+  const y = p[0];
   const x1 = a[1];
   const y1 = a[0];
   const x2 = b[1];
@@ -1315,7 +1288,6 @@ function getDistanceToSegment(p: [number, number], a: [number, number], b: [numb
   };
 }
 
-// Solves closest point and distance across a multi-segment line course
 function getClosestSegmentDistance(lat: number, lng: number, course: [number, number][]) {
   let minSegDist = Infinity;
   let closestSegmentIndex = 0;
@@ -1482,7 +1454,6 @@ function clampDepthForBody(rawDepth: number, context: SurfaceContext, zoneType: 
   }
 }
 
-// Determines if point matches any water body (reservoir, river, lakes) and computes detailed GIS attributes
 function getWaterBodyAttributes(lat: number, lng: number, levelsByBody: WaterLevelsByBody) {
   const levels = normalizeLevelsByBody(levelsByBody);
   const context = resolveSurfaceContext(lat, lng, levels);
@@ -1662,25 +1633,21 @@ function getWaterBodyAttributes(lat: number, lng: number, levelsByBody: WaterLev
   return null;
 }
 
-// Elevation and depth calculation model for each coordinate
-// Static physical land elevation ONLY (as if there is no riverbed)
 function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLevelsByBody): number {
   const normalizedLevels = normalizeLevelsByBody(levelsByBody);
-  // 1. Distance to the reservoir at level 120
+
   const resResult = getClosestSegmentDistance(lat, lng, SMOOTH_RESERVOIR_COURSE);
   const resProgress = getSegmentProgressFromLength(resResult.segmentIndex, resResult.t, RESERVOIR_CUMULATIVE_LENGTHS);
   const reservoirWidth = getInterpolatedReservoirWidth(resProgress, normalizedLevels.reservoir);
   const reservoirWaterSurface = 243.0 + (normalizedLevels.reservoir - NORMAL_GAUGE_LEVEL) / 150;
   const resDistFromShore = Math.max(0, resResult.distance - reservoirWidth);
 
-  // 2. Distance to the river at level 120
   const rivResult = getClosestSegmentDistance(lat, lng, SMOOTH_YENISEY_COURSE);
   const progress = getSegmentProgressFromLength(rivResult.segmentIndex, rivResult.t, YENISEY_CUMULATIVE_LENGTHS);
   const baseRivWidth = getInterpolatedRiverWidth(progress);
   const riverWaterSurface = getRiverWaterSurfaceElevation(progress, normalizedLevels.river);
   const rivDistFromShore = Math.max(0, rivResult.distance - baseRivWidth);
 
-  // Determine closest main water body (river vs reservoir) at base level
   let minDistFromShore = rivDistFromShore;
   let shoreWaterSurface = riverWaterSurface;
 
@@ -1689,12 +1656,10 @@ function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLev
     shoreWaterSurface = reservoirWaterSurface;
   }
 
-  // 3. Distance to region-specific lakes (Bele, Shira, Tagarskoye) at base level (levelFactor = 0)
   let nearLake = false;
   let lakeSurface = 140;
   let lakeDist = 999;
 
-  // Lake Tagarskoye
   const dLatT = lat - 53.59;
   const dLngT = lng - 92.25;
   const distT = Math.sqrt(dLatT * dLatT + dLngT * dLngT);
@@ -1704,7 +1669,6 @@ function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLev
     lakeDist = Math.max(0, distT - 0.012);
   }
 
-  // Lake Shira
   const dLatS = lat - 54.49;
   const dLngS = lng - 90.21;
   const distS = Math.sqrt(dLatS * dLatS + dLngS * dLngS);
@@ -1714,7 +1678,6 @@ function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLev
     lakeDist = Math.max(0, distS - 0.02);
   }
 
-  // Lake Bele
   const dLatB1 = lat - 54.66;
   const dLngB1 = lng - 90.10;
   const distB1 = Math.sqrt(dLatB1 * dLatB1 + dLngB1 * dLngB1);
@@ -1733,23 +1696,21 @@ function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLev
     shoreWaterSurface = lakeSurface;
   }
 
-  // Calculate raw regional terrain elevation baseline
   let rawTerrainHeight = 140;
 
-  // Mountainous zones
   if (lng > 92.7 && lat < 56.1) {
-    // Sayan mountains range (foothills of Eastern Sayan)
+
     const dLat = lat - 55.9;
     const dLng = lng - 92.95;
     const mountainProximity = Math.max(0, 1 - Math.sqrt(dLat * dLat + dLng * dLng) / 0.5);
-    rawTerrainHeight = 150 + mountainProximity * 650; // up to 800m
+    rawTerrainHeight = 150 + mountainProximity * 650;
   }
   else if (lat < 55.96) {
-    // Mountainous borders of the Krasnoyarsk Reservoir (e.g., near Biryusa karst and Divnogorsk)
+
     const dLat = lat - 55.90;
     const dLng = lng - 92.30;
     const mountainProximity = Math.max(0, 1 - Math.sqrt(dLat * dLat + dLng * dLng) / 0.4);
-    rawTerrainHeight = 220 + mountainProximity * 550; // up to 770m
+    rawTerrainHeight = 220 + mountainProximity * 550;
   }
   else if (lng > 93.0) {
     rawTerrainHeight = 180 + (lng - 93.0) * 120;
@@ -1757,32 +1718,25 @@ function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLev
   else if (lng < 92.2) {
     rawTerrainHeight = 110 + (lng - 91.0) * 40;
   } else {
-    // Flat/rolling plains of Krasnoyarsk forest-steppe
+
     rawTerrainHeight = 140 + (lat - 56.0) * 30;
   }
 
-  // Multi-frequency coherent topographic noise for realistic ridges and valleys
   const noise = Math.sin(lat * 150) * Math.cos(lng * 150) * 12.0
               + Math.sin(lat * 380) * Math.cos(lng * 380) * 4.0
               + Math.sin(lat * 80) * Math.sin(lng * 80) * 22.0
-              + Math.cos(lat * 25) * Math.sin(lng * 25) * 45.0; // regional rolling hills
+              + Math.cos(lat * 25) * Math.sin(lng * 25) * 45.0;
 
-  // Smoothstep blend factor based on distance from the shore.
-  // transitionRange of 0.08 degrees is roughly 8km, giving a natural rise.
   const transitionRange = 0.08;
   const t = Math.min(1.0, minDistFromShore / transitionRange);
   const smoothT = t * t * (3 - 2 * t);
 
-  // The shore is just slightly above water level
   const shoreElevation = shoreWaterSurface + 1.5;
 
-  // Apply noise primarily as we move into the rugged hills
   const rawTerrainWithNoise = rawTerrainHeight + noise * smoothT;
 
-  // Blend elevation smoothly
   let terrainHeight = shoreElevation + smoothT * (rawTerrainWithNoise - shoreElevation);
 
-  // Guarantee land elevation never drops below the adjacent water surface level
   if (terrainHeight < shoreWaterSurface + 0.5) {
     terrainHeight = shoreWaterSurface + 0.5 + minDistFromShore * 1500.0;
   }
@@ -1799,23 +1753,22 @@ function calculateGeoProfile(
   getRealElevation?: (lat: number, lng: number) => number | null
 ) {
   const normalizedLevels = normalizeLevelsByBody(levelsByBody);
-  // Convert coordinate to tile coordinate to check if pixel is water
-  // We MUST round zoom to the nearest integer to align perfectly with cached Leaflet tiles!
+
   const intZoom = Math.round(zoom);
   const n = Math.pow(2, intZoom);
   const xTile = ((lng + 180) / 360) * n;
   const latRad = (lat * Math.PI) / 180;
-  
+
   let isWaterPixel = false;
   let isBaseWaterPixel = false;
-  
+
   if (Math.abs(lat) <= 85.0511) {
     const yTile = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
     const tileX = Math.floor(xTile);
     const tileY = Math.floor(yTile);
     const pixelX = Math.max(0, Math.min(255, Math.floor((xTile - tileX) * 256)));
     const pixelY = Math.max(0, Math.min(255, Math.floor((yTile - tileY) * 256)));
-    
+
     const tileKey = `${tileX}:${tileY}:${intZoom}`;
     const canvas = tileCanvasCache.get(tileKey);
     if (canvas) {
@@ -1826,7 +1779,7 @@ function calculateGeoProfile(
           const alpha = pixel[3];
           if (alpha > 0) {
             isWaterPixel = true;
-            // baseAlpha is 205, floodAlpha is 140. We check if it was naturally water on OSM tile.
+
             isBaseWaterPixel = (alpha > 180);
           }
         } catch (e) {
@@ -1842,7 +1795,6 @@ function calculateGeoProfile(
   const floodComparableSurface = context.floodSurfaceElevation;
   const rivResult = context.rivResult;
 
-  // Get real or base terrain elevation
   const realElev = getRealElevation ? getRealElevation(lat, lng) : null;
   let groundElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng, normalizedLevels);
   let depth = 0;
@@ -1853,14 +1805,13 @@ function calculateGeoProfile(
 
   if (isWaterPixel) {
     if (isBaseWaterPixel) {
-      // Natural OSM water body (riverbed!). This is the blue part drawn from the blue map.
+
       let modeledDepth = getLocalChannelDepth(context);
       if (baseWaterAttr && baseWaterAttr.isWater && (baseWaterAttr.zoneType === 'river' || baseWaterAttr.zoneType === 'shoal')) {
         modeledDepth = baseWaterAttr.depth;
       }
       modeledDepth = clampDepthForBody(modeledDepth, context, 'river');
 
-      // Batymetry is authoritative in the channel; DEM only constrains impossible bed-above-surface cases.
       let modeledBedElevation = currentWaterSurface - modeledDepth;
       if (realElev !== null) {
         modeledBedElevation = Math.min(modeledBedElevation, realElev - 0.2);
@@ -1871,8 +1822,7 @@ function calculateGeoProfile(
       zoneType = (baseWaterAttr && baseWaterAttr.zoneType === 'shoal') ? 'shoal' : 'river';
       zoneName = baseWaterAttr ? baseWaterAttr.zoneName : getRiverSegmentName(context.riverProgress);
     } else {
-      // Flooded land! (dilated water pixel)
-      // Only considered flooded if water surface is physically higher than ground elevation!
+
       if (Number.isFinite(floodComparableSurface) && floodComparableSurface > groundElevation) {
         const boundedDepth = clampDepthForBody(floodComparableSurface - groundElevation, context, 'flooded_bank');
         const monotonicCap = Math.max(0.3, getFloodedBankDepthCap(context));
@@ -1886,20 +1836,19 @@ function calculateGeoProfile(
           zoneName = 'Затопленная суша (Пойма)';
         }
       } else {
-        // Otherwise, it is dry land even if within the dilated pixel radius
+
         depth = 0;
         zoneType = 'land';
         zoneName = groundElevation > 400 ? 'Горный хребет (Саяны)' : groundElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)';
       }
     }
   } else {
-    // Strictly dry land! No depth, zoneType is land
+
     depth = 0;
     zoneType = 'land';
     zoneName = groundElevation > 400 ? 'Горный хребет (Саяны)' : groundElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)';
   }
 
-  // Any water shallower than or equal to 2m is treated as shoal.
   if (depth > 0 && depth <= 2 && zoneType !== 'land') {
     zoneType = 'shoal';
     if (!zoneName.includes('Мель')) {
@@ -1949,8 +1898,6 @@ function getSurfaceColor(surface: SurfaceType): string {
   }
 }
 
-// Collects river/reservoir centerline points within the A->B bounding box.
-// Used only to size the lateral search corridor so river meanders stay inside it.
 function buildCorridorCenterline(
   start: [number, number],
   end: [number, number]
@@ -1998,8 +1945,7 @@ export default function HydroMap({
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
-  
-  // Layer groups to easily manage toggles
+
   const markersGroupRef = useRef<L.LayerGroup | null>(null);
   const floodGroupRef = useRef<L.LayerGroup | null>(null);
   const iceGroupRef = useRef<L.LayerGroup | null>(null);
@@ -2085,11 +2031,9 @@ export default function HydroMap({
       if (!Array.isArray(parsed)) return;
       setNavigationMarkers(parsed.filter((item) => item && typeof item.id === 'string'));
     } catch (_err) {
-      // Keep startup resilient if storage is malformed.
+
     }
   }, []);
-
-  // Restored markers trigger an automatic recompute, so we do not persist geometry here.
 
   useEffect(() => {
     depthPaletteRef.current = depthPalette;
@@ -2107,7 +2051,7 @@ export default function HydroMap({
     try {
       localStorage.setItem(MARKERS_STORAGE_KEY, JSON.stringify(navigationMarkers));
     } catch (_err) {
-      // Keep updates best-effort.
+
     }
     navigationMarkersRef.current = navigationMarkers;
   }, [navigationMarkers]);
@@ -2136,10 +2080,10 @@ export default function HydroMap({
     if (elevationTimeoutRef.current) {
       clearTimeout(elevationTimeoutRef.current);
     }
-    
+
     elevationTimeoutRef.current = setTimeout(async () => {
       const key = formatElevationKey(lat, lng);
-      
+
       if (elevationCacheRef.current.has(key)) {
         return;
       }
@@ -2204,7 +2148,6 @@ export default function HydroMap({
     return { passable: true, surface: 'river' };
   }, []);
 
-  // Local depth model (meters) used both for routing cost and segment enrichment.
   const sampleDepth = useCallback((lat: number, lng: number): number => {
     const attrs = getWaterBodyAttributes(lat, lng, levelsByBodyRef.current);
     if (!attrs || !attrs.isWater) return 0;
@@ -2294,11 +2237,10 @@ export default function HydroMap({
     getRealElevationValueRef.current = getRealElevationValue;
   }, [getRealElevationValue]);
 
-  // Synchronize hover info when fetched elevations or other states update
   useEffect(() => {
     if (!hoveredLatLngRef.current) return;
     const { lat, lng } = hoveredLatLngRef.current;
-    
+
     const realElev = getRealElevationValue(lat, lng);
 
     if (!layers.water) {
@@ -2362,10 +2304,6 @@ export default function HydroMap({
     setRouteStatus('building');
     setRouteError(null);
 
-    // The overlay's "second layer" filled water = OSM water mask (the seed) grown by
-    // the flood simulation. So routing navigates that SAME filled area: a cell is water
-    // when the simulated depth model floods it, OR when the underlying rendered water
-    // mask covers it. The simulated part makes the route react to the water level.
     const isSimulatedWater = (lat: number, lng: number) => {
       const attrs = getWaterBodyAttributes(lat, lng, levelsByBodyRef.current);
       return Boolean(attrs && attrs.isWater && attrs.depth > 0);
@@ -2373,7 +2311,7 @@ export default function HydroMap({
 
     routeDebounceRef.current = setTimeout(() => {
       void (async () => {
-        // Build the bounding box covering the A->B arc plus the river centerline, then pad it.
+
         const corridorCenterline = buildCorridorCenterline(start, end);
         const latValues = [start[0], end[0], ...corridorCenterline.map((p) => p[0])];
         const lngValues = [start[1], end[1], ...corridorCenterline.map((p) => p[1])];
@@ -2396,7 +2334,6 @@ export default function HydroMap({
           return;
         }
 
-        // Navigable water = OSM blue mask when loaded; simulated flood only if tile missing.
         const isWater = (lat: number, lng: number) => {
           const osm = store.sampleLoaded(lat, lng, routingZoom);
           if (osm === true) return true;
@@ -2420,9 +2357,6 @@ export default function HydroMap({
           });
         }
 
-        // Routing depth: prefer the simulated depth; where only the OSM mask covers a
-        // cell (analytic model returns 0) assume a navigable default so the cell is not
-        // wrongly treated as too shallow / impassable.
         const sampleRouteDepth = (lat: number, lng: number) => {
           const simulated = sampleDepth(lat, lng);
           if (simulated > 0) return simulated;
@@ -2521,8 +2455,6 @@ export default function HydroMap({
     waterState.currentLevel
   ]);
 
-  // Metrics + warnings derive from the raw routes, boat profile and live wind.
-  // Recomputed instantly when boat/payload changes — no need to rebuild the path.
   const computedRoutes = useMemo<ComputedRoute[]>(() => {
     const modes: RouteMode[] = ['fast', 'economy', 'shortest', 'safe'];
     const list: ComputedRoute[] = [];
@@ -2566,7 +2498,6 @@ export default function HydroMap({
     [computedRoutes, selectedRouteMode]
   );
 
-  // Live wind for the route start point (Open-Meteo). No fabricated fallback.
   useEffect(() => {
     const startMarker = navigationMarkers.find((item) => item.type === 'start');
     if (!startMarker) {
@@ -2597,17 +2528,15 @@ export default function HydroMap({
     };
   }, [navigationMarkers]);
 
-  // Persist the selected route geometry (best-effort, single latest route).
   useEffect(() => {
     if (!selectedComputed) return;
     try {
       localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(selectedComputed.result));
     } catch (_err) {
-      // best-effort
+
     }
   }, [selectedComputed]);
 
-  // Apply a saved route loaded from the sidebar: restore markers, fit bounds.
   useEffect(() => {
     if (!loadRouteRequest) return;
     setNavigationMarkers(loadRouteRequest.markers);
@@ -2618,7 +2547,7 @@ export default function HydroMap({
       try {
         map.fitBounds(L.latLngBounds(coords as L.LatLngExpression[]), { padding: [40, 40] });
       } catch (_err) {
-        // ignore invalid bounds
+
       }
     }
     onLoadRouteConsumed?.();
@@ -2652,23 +2581,20 @@ export default function HydroMap({
     onSaveRoute(saved);
   }, [selectedComputed, onSaveRoute, resolvedBoat, currentPayloadKg, dataSources]);
 
-  // Initialize Map
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
 
-    // Center on Krasnoyarsk Krai along the Yenisey River
     const map = L.map(mapContainerRef.current, {
-      center: [58.5, 91.5], // Centered between Krasnoyarsk and Yeniseysk
+      center: [58.5, 91.5],
       zoom: 5,
       minZoom: 3,
       maxZoom: 15,
-      zoomControl: false, // Custom zoom buttons in top right
-      attributionControl: false // Cleaner interface like Yandex
+      zoomControl: false,
+      attributionControl: false
     });
 
     mapRef.current = map;
 
-    // Vertical scale line with distance label on the right.
     const scaleHeightPx = 72;
     let scaleLabelEl: HTMLDivElement | null = null;
     const verticalScaleControl = new L.Control({ position: 'topleft' });
@@ -2738,7 +2664,6 @@ export default function HydroMap({
     map.on('resize', recenterVerticalScale);
     map.on('zoom', recenterVerticalScale);
 
-    // Add Layer Groups
     markersGroupRef.current = L.layerGroup().addTo(map);
     floodGroupRef.current = L.layerGroup().addTo(map);
     iceGroupRef.current = L.layerGroup().addTo(map);
@@ -2748,7 +2673,6 @@ export default function HydroMap({
     glacierGroupRef.current = L.layerGroup().addTo(map);
     routeLayerGroupRef.current = L.layerGroup().addTo(map);
 
-    // Persistent Water Overlay
     const waterOverlay = new (WaterOverlayClass as any)('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       crossOrigin: 'anonymous',
@@ -2799,20 +2723,18 @@ export default function HydroMap({
       selectRoutePoint(e.latlng.lat, e.latlng.lng, preferredMode);
     });
 
-    // Track mouse coordinates for dynamic depth & elevation profile
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       const lat = e.latlng.lat;
       const lng = e.latlng.lng;
       hoveredLatLngRef.current = { lat, lng };
 
-      // Trigger debounced DEM point sampling
       fetchElevationOnHoverRef.current(lat, lng);
 
       const realElev = getRealElevationValueRef.current(lat, lng);
 
       if (!layersRef.current.water) {
         const fallbackElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng, levelsByBodyRef.current);
-        // If water layer is disabled, treat everything as dry land
+
         setHoverInfo({
           lat: Number(lat.toFixed(4)),
           lng: Number(lng.toFixed(4)),
@@ -2847,7 +2769,6 @@ export default function HydroMap({
     map.on('zoomstart', startInteraction);
     map.on('movestart', startInteraction);
 
-    // Handle zoomend to dynamically scale river widths
     map.on('zoomend', () => {
       setZoom(map.getZoom());
       settleInteraction();
@@ -2875,7 +2796,6 @@ export default function HydroMap({
     };
   }, [prefetchVisibleDemTiles, selectRoutePoint]);
 
-  // Sync Base Tile Layer based on viewType
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -2888,20 +2808,20 @@ export default function HydroMap({
     let options: L.TileLayerOptions = {};
 
     if (viewType === 'scheme') {
-      // Standard clean OpenStreetMap schema
+
       url = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
       options = {
         maxZoom: 19,
         className: 'osm-tiles'
       };
     } else if (viewType === 'satellite') {
-      // Esri World Imagery (Real Satellite images)
+
       url = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
       options = {
         maxZoom: 18
       };
     } else {
-      // OpenTopoMap (Shows depth/topography very elegantly, perfect substitute for GEBCO / Relief)
+
       url = 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png';
       options = {
         maxZoom: 17
@@ -2911,14 +2831,12 @@ export default function HydroMap({
     tileLayerRef.current = L.tileLayer(url, { ...options, zIndex: 1 }).addTo(map);
   }, [viewType]);
 
-  // Sync Water Overlay TileLayer Redraw and Visibility
   useEffect(() => {
     const waterOverlay = waterOverlayRef.current as any;
     if (!waterOverlay) return;
-    
-    // Toggle opacity based on layers.water
+
     waterOverlay.setOpacity(layers.water ? 1.0 : 0.0);
-    
+
     if (layers.water) {
       void prefetchVisibleDemTiles(true);
       waterOverlay.redrawInPlace(true);
@@ -2928,12 +2846,10 @@ export default function HydroMap({
     }
   }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles]);
 
-  // Sync Vector Flooding and Shallows Features
   useEffect(() => {
     if (floodGroupRef.current) floodGroupRef.current.clearLayers();
   }, [layers.water, waterState.levelsByBody]);
 
-  // Sync Ice Cover Layers
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -2962,10 +2878,9 @@ export default function HydroMap({
     }
   }, [layers.ice, iceState]);
 
-  // Sync Monitoring Stations Markers
   useEffect(() => {
     if (markersGroupRef.current) markersGroupRef.current.clearLayers();
-    // Hydropost map info is intentionally hidden.
+
   }, [layers.stations, stations, selectedStationId]);
 
   useEffect(() => {
@@ -3008,7 +2923,6 @@ export default function HydroMap({
       return;
     }
 
-    // Draw non-selected routes first (thin, dimmed), so the selected one stays on top.
     const ordered = [...computedRoutes].sort((a, b) => {
       const aSel = a.mode === selectedRouteMode ? 1 : 0;
       const bSel = b.mode === selectedRouteMode ? 1 : 0;
@@ -3029,7 +2943,6 @@ export default function HydroMap({
         sticky: true
       });
 
-      // Highlight dangerous sections on the selected route.
       if (isSelected) {
         route.result.segments.forEach((segment) => {
           if (segment.dangerous || segment.blocked) {
@@ -3050,13 +2963,11 @@ export default function HydroMap({
     });
   }, [computedRoutes, selectedRouteMode]);
 
-  // Sync Shipping and Krasnoyarsk GES Layers
   useEffect(() => {
     if (flowGroupRef.current) flowGroupRef.current.clearLayers();
-    // GES map info is intentionally hidden.
+
   }, [layers.shipping, waterState.isGesGatesOpen, waterState.gesDischargeRate, waterState.currentLevel]);
 
-  // Fetch + draw OSM wetlands (swamps) and glaciers via Overpass for the current view.
   const refreshNaturalOverlays = useCallback(async () => {
     const map = mapRef.current;
     if (!map) return;
@@ -3068,7 +2979,7 @@ export default function HydroMap({
       setOverlayStatus('idle');
       return;
     }
-    // Overpass returns too much data at low zoom; only query closer views.
+
     if (map.getZoom() < 7) {
       return;
     }
@@ -3134,7 +3045,6 @@ export default function HydroMap({
     };
   }, [layers.swamps, layers.glaciers, refreshNaturalOverlays]);
 
-  // Zoom control triggers
   const handleZoomIn = () => mapRef.current?.zoomIn();
   const handleZoomOut = () => mapRef.current?.zoomOut();
   const handleResetView = () => {
@@ -3150,8 +3060,7 @@ export default function HydroMap({
 
   return (
     <div className={`relative w-full h-full min-h-0 bg-slate-50 overflow-hidden shadow-inner flex flex-col transition-all duration-300 ${isSidebarOpen ? 'border border-slate-200 rounded-2xl' : 'border-0 rounded-none'}`}>
-      
-      {/* 1. MAP CANVAS HOLDER */}
+
       <div
         ref={mapContainerRef}
         className="w-full h-full z-10"
@@ -3167,13 +3076,12 @@ export default function HydroMap({
         </button>
       )}
 
-      {/* 2. DYNAMIC PROFILE HUD (Real-time depth & elevation data on hover) */}
       <div className="absolute top-4 left-4 p-4 bg-white/95 backdrop-blur-md border border-slate-200/80 rounded-2xl shadow-lg z-20 w-[280px] text-left transition-all duration-200 pointer-events-none">
         <h4 className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider mb-2 flex items-center gap-1.5">
-          <Activity size={13} className="text-blue-500 animate-pulse" /> 
+          <Activity size={13} className="text-blue-500 animate-pulse" />
           Профиль высот и глубин (HUD)
         </h4>
-        
+
         {hoverInfo ? (
           <div className="space-y-2.5">
             <div className="flex items-start gap-2">
@@ -3251,7 +3159,6 @@ export default function HydroMap({
         )}
       </div>
 
-      {/* 3. COMPASS AND NORTH WIND INDICATOR */}
       <div className="absolute bottom-4 left-4 p-3 bg-white border border-slate-200/80 rounded-xl shadow-md pointer-events-none z-20 flex items-center gap-3">
         <div className="relative w-9 h-9 border border-slate-200 rounded-full flex items-center justify-center bg-slate-50">
           <Compass className="text-slate-600 animate-pulse" size={20} />
@@ -3267,7 +3174,6 @@ export default function HydroMap({
         </div>
       </div>
 
-      {/* 3. NAVIGATION BUTTONS (Yandex Maps Clean White Style) */}
       <div className="absolute top-4 right-4 flex flex-col gap-2 z-20 w-[260px] max-h-[calc(100%-2rem)] overflow-y-auto">
         <div className="bg-white border border-slate-200 rounded-xl shadow-md p-2.5">
           <div className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider mb-2">
@@ -3298,7 +3204,6 @@ export default function HydroMap({
             </button>
           </div>
 
-          {/* Active boat (read-only — configure in sidebar) */}
           <div className="mb-2 p-2 bg-slate-50 rounded-lg border border-slate-100">
             <div className="text-[9px] font-bold uppercase text-slate-400 mb-1">Лодка</div>
             <div className="text-[11px] font-bold text-slate-800 truncate">{resolvedBoat.name}</div>
@@ -3339,21 +3244,21 @@ export default function HydroMap({
         )}
 
         <div className="flex flex-col bg-white border border-slate-200 rounded-xl shadow-md overflow-hidden">
-          <button 
+          <button
             onClick={handleZoomIn}
             className="p-2.5 hover:bg-slate-50 border-b border-slate-100 text-slate-600 transition-colors"
             title="Приблизить карту"
           >
             <Maximize2 size={15} />
           </button>
-          <button 
+          <button
             onClick={handleZoomOut}
             className="p-2.5 hover:bg-slate-50 border-b border-slate-100 text-slate-600 transition-colors"
             title="Отдалить карту"
           >
             <Minimize2 size={15} />
           </button>
-          <button 
+          <button
             onClick={handleResetView}
             className="py-1.5 text-[9px] font-bold text-slate-500 hover:bg-slate-50 text-center transition-colors font-mono"
             title="Сбросить на Сибирь"
@@ -3364,7 +3269,6 @@ export default function HydroMap({
 
       </div>
 
-      {/* 4. DYNAMIC ACCESSIBLE SLIDER ON MAP (Ручной переключатель уровня воды) */}
       <div className="absolute bottom-4 right-4 bg-white p-3 border border-slate-200 rounded-xl shadow-md z-20 w-[240px] text-left">
         <div className="flex justify-between items-center text-xs mb-1">
           <span className="font-bold text-slate-700 flex items-center gap-1">
@@ -3374,9 +3278,9 @@ export default function HydroMap({
             {relativeWaterLevel > 0 ? `+${relativeWaterLevel}` : relativeWaterLevel} см
           </span>
         </div>
-        
+
         {onWaterLevelChange && (
-          <input 
+          <input
             type="range"
             min="-900"
             max="600"
@@ -3385,7 +3289,7 @@ export default function HydroMap({
             className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-500"
           />
         )}
-        
+
         <div className="flex justify-between text-[8px] text-slate-400 font-mono font-bold mt-1">
           <span>-500см</span>
           <span>0см (База)</span>

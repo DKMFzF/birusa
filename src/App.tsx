@@ -1,11 +1,11 @@
 import { useState, useMemo, useEffect } from 'react';
-import { 
-  WaterLevelState, 
+import {
+  WaterLevelState,
   WaterLevelsByBody,
-  IceState, 
-  WeatherData, 
-  MapLayerConfig, 
-  MapViewType, 
+  IceState,
+  WeatherData,
+  MapLayerConfig,
+  MapViewType,
   MonitoringStation,
   DepthPaletteId,
   SavedRoute,
@@ -27,7 +27,7 @@ import {
   DEFAULT_BOAT_ID,
   COMPETITION_BOAT_PRESET
 } from './utils/boatProfiles';
-import { 
+import {
   ShieldAlert
 } from 'lucide-react';
 
@@ -53,12 +53,12 @@ function applyGlobalLevel(level: number, levelsByBody: WaterLevelsByBody = DEFAU
 }
 
 export default function App() {
-  // 1. Central Hydrology and Environmental States (Yenisey / Krasnoyarsk context)
+
   const [waterState, setWaterState] = useState<WaterLevelState>({
     currentLevel: BASE_SCENARIO_LEVEL,
     targetLevel: BASE_SCENARIO_LEVEL,
     isGesGatesOpen: false,
-    gesDischargeRate: 2600, // starting discharge in m³/s
+    gesDischargeRate: 2600,
     levelsByBody: DEFAULT_WATER_LEVELS_BY_BODY
   });
 
@@ -164,19 +164,17 @@ export default function App() {
     [previewBoat, activeBoat]
   );
 
-  // 2. Monitoring Stations Data Synchronization with real-world Yenisey physics
   const getRecalculatedStations = (): MonitoringStation[] => {
     const baseLevel = waterState.levelsByBody.river;
     const discharge = waterState.gesDischargeRate;
 
-    // We calculate levels at different gauge stations along the Yenisey river:
     return [
       {
         id: 'divnogorsk',
         name: 'г. Дивногорск (ниже Красноярской ГЭС)',
         lat: 55.9597,
         lng: 92.3688,
-        // Extremely dependent on the direct GES discharge
+
         currentLevel: Math.round((discharge - 2000) * 0.05 + baseLevel * 0.3),
         trend: discharge > 3500 ? 'up' : discharge < 2200 ? 'down' : 'stable',
         isCritical: Math.round((discharge - 2000) * 0.05 + baseLevel * 0.3) >= 450,
@@ -189,7 +187,7 @@ export default function App() {
         name: 'г. Красноярск (остров Отдыха)',
         lat: 56.0090,
         lng: 92.8970,
-        // Highly dependent on GES discharge + tributary inputs
+
         currentLevel: Math.round((discharge - 2000) * 0.042 + baseLevel * 0.45),
         trend: discharge > 3000 ? 'up' : discharge < 2400 ? 'down' : 'stable',
         isCritical: Math.round((discharge - 2000) * 0.042 + baseLevel * 0.45) >= 500,
@@ -202,10 +200,10 @@ export default function App() {
         name: 'г. Енисейск (Средний Енисей)',
         lat: 58.4520,
         lng: 92.1830,
-        // Spring thaw and ice jams cause extreme water level rises here (up to 8-10 meters!)
+
         currentLevel: Math.round(
-          baseLevel * 1.1 + 
-          (iceState.averageThickness > 35 && weather.temperature > -5 ? 280 : 0) // Ice jam water pileup effect
+          baseLevel * 1.1 +
+          (iceState.averageThickness > 35 && weather.temperature > -5 ? 280 : 0)
         ),
         trend: baseLevel > 200 ? 'up' : baseLevel < 50 ? 'down' : 'stable',
         isCritical: Math.round(baseLevel * 1.1 + (iceState.averageThickness > 35 && weather.temperature > -5 ? 280 : 0)) >= 800,
@@ -246,31 +244,29 @@ export default function App() {
     iceState.averageThickness,
     weather.temperature
   ]);
-  const currentSelectedStationObj = selectedStation 
-    ? stations.find(s => s.id === selectedStation.id) || null 
+  const currentSelectedStationObj = selectedStation
+    ? stations.find(s => s.id === selectedStation.id) || null
     : null;
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#f8fafc] text-slate-800 font-sans flex flex-col transition-colors duration-300">
       <main className={`flex-1 min-h-0 w-full flex flex-col transition-all duration-300 ${isSidebarOpen ? 'p-2 lg:p-3 gap-3' : 'p-0 gap-0'}`}>
-        
-        {/* Dynamic warning banner if flooding or severe GES discharges are active */}
+
         {waterState.gesDischargeRate >= 7000 && (
           <div className="p-4 bg-rose-500/5 border border-rose-500/20 text-rose-700 rounded-2xl text-xs flex gap-3.5 items-start text-left shadow-sm">
             <ShieldAlert className="shrink-0 text-rose-500 mt-0.5" size={20} />
             <div>
-              <strong className="font-extrabold text-rose-800 text-sm">Внимание! Чрезвычайный холостой водосброс Красноярской ГЭС</strong> 
+              <strong className="font-extrabold text-rose-800 text-sm">Внимание! Чрезвычайный холостой водосброс Красноярской ГЭС</strong>
               <p className="mt-1 text-slate-600">
-                Расход воды через плотину увеличен до <strong className="text-rose-700">{waterState.gesDischargeRate} м³/с</strong>. Открыты водосбросные пролеты. 
+                Расход воды через плотину увеличен до <strong className="text-rose-700">{waterState.gesDischargeRate} м³/с</strong>. Открыты водосбросные пролеты.
                 Угроза подтопления пониженных участков Красноярска, Дивногорска и прибрежных дачных поселков ниже по течению Енисея. Набережные города залиты водой!
               </p>
             </div>
           </div>
         )}
 
-        {/* TOP LEVEL: SIDEPANEL & INTERACTIVE LEAFLET GEO-MAP CONTAINER */}
         <div className={`flex-1 min-h-0 flex flex-col md:flex-row transition-all duration-300 ${isSidebarOpen ? 'gap-3' : 'gap-0'}`}>
-          {/* Yandex Maps-style side search & presets console */}
+
           {isSidebarOpen && (
           <SearchSidebar
             onCollapse={() => setIsSidebarOpen(false)}
@@ -304,7 +300,6 @@ export default function App() {
           />
           )}
 
-          {/* Interactive OSM Geo Map */}
           <div className="flex-1 min-h-0 flex flex-col">
             <HydroMap
               isSidebarOpen={isSidebarOpen}
