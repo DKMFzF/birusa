@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { 
   WaterLevelState, 
   WaterLevelsByBody,
@@ -6,10 +6,18 @@ import {
   WeatherData, 
   MapLayerConfig, 
   MapViewType, 
-  MonitoringStation 
+  MonitoringStation,
+  DepthPaletteId,
+  SavedRoute
 } from './types';
 import HydroMap from './components/HydroMap';
 import SearchSidebar from './components/SearchSidebar';
+import {
+  loadSavedRoutes,
+  persistSavedRoutes,
+  exportSavedRoutes,
+  importSavedRoutesFromFile
+} from './utils/savedRoutes';
 import { 
   ShieldAlert
 } from 'lucide-react';
@@ -67,11 +75,47 @@ export default function App() {
     weather: true,
     shipping: true,
     stations: true,
-    depth: true
+    depth: true,
+    swamps: false,
+    glaciers: false
   });
 
   const [viewType, setViewType] = useState<MapViewType>('scheme');
   const [selectedStation, setSelectedStation] = useState<MonitoringStation | null>(null);
+  const [depthPalette, setDepthPalette] = useState<DepthPaletteId>('classic');
+  const [savedRoutes, setSavedRoutes] = useState<SavedRoute[]>([]);
+  const [routeToLoad, setRouteToLoad] = useState<SavedRoute | null>(null);
+
+  useEffect(() => {
+    setSavedRoutes(loadSavedRoutes());
+  }, []);
+
+  const handleSaveRoute = (route: SavedRoute) => {
+    setSavedRoutes((prev) => {
+      const next = [route, ...prev];
+      persistSavedRoutes(next);
+      return next;
+    });
+  };
+
+  const handleDeleteRoute = (id: string) => {
+    setSavedRoutes((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      persistSavedRoutes(next);
+      return next;
+    });
+  };
+
+  const handleImportRoutes = async (file: File) => {
+    const imported = await importSavedRoutesFromFile(file);
+    if (!imported) return;
+    setSavedRoutes((prev) => {
+      const existingIds = new Set(prev.map((item) => item.id));
+      const merged = [...imported.filter((item) => !existingIds.has(item.id)), ...prev];
+      persistSavedRoutes(merged);
+      return merged;
+    });
+  };
 
   // 2. Monitoring Stations Data Synchronization with real-world Yenisey physics
   const getRecalculatedStations = (): MonitoringStation[] => {
@@ -194,6 +238,13 @@ export default function App() {
             stations={stations}
             selectedStation={currentSelectedStationObj}
             onStationSelect={setSelectedStation}
+            depthPalette={depthPalette}
+            setDepthPalette={setDepthPalette}
+            savedRoutes={savedRoutes}
+            onLoadSavedRoute={setRouteToLoad}
+            onDeleteSavedRoute={handleDeleteRoute}
+            onExportSavedRoutes={() => exportSavedRoutes(savedRoutes)}
+            onImportSavedRoutes={handleImportRoutes}
           />
 
           {/* Interactive OSM Geo Map */}
@@ -207,6 +258,10 @@ export default function App() {
               stations={stations}
               onStationSelect={setSelectedStation}
               selectedStationId={selectedStation ? selectedStation.id : null}
+              depthPalette={depthPalette}
+              onSaveRoute={handleSaveRoute}
+              loadRouteRequest={routeToLoad}
+              onLoadRouteConsumed={() => setRouteToLoad(null)}
               onWaterLevelChange={(level) => setWaterState(prev => ({
                 ...prev,
                 currentLevel: level,

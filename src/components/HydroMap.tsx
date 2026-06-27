@@ -1,5 +1,5 @@
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { 
   WaterLevelState, 
   WaterLevelsByBody,
@@ -39,6 +39,25 @@ import {
   WaterPointClassification
 } from '../utils/waterRouting';
 import { pickRoutingZoom, WaterTileStore } from '../utils/waterTiles';
+import { getDepthColor, DEPTH_PALETTES } from '../utils/depthPalettes';
+import {
+  BLOWER_CONFIGS,
+  DEFAULT_BOAT,
+  ROUTE_MODE_META,
+  computeRouteMetrics,
+  buildWarnings,
+  summarizeDataSources
+} from '../utils/routeModes';
+import { fetchOsmNaturalOverlays } from '../utils/osmOverlays';
+import { fetchWindFromOpenMeteo } from '../utils/weather';
+import RouteCards from './RouteCards';
+import {
+  BlowerMode,
+  ComputedRoute,
+  DepthPaletteId,
+  RouteMode,
+  SavedRoute
+} from '../types';
 
 interface HydroMapProps {
   waterState: WaterLevelState;
@@ -50,6 +69,10 @@ interface HydroMapProps {
   onStationSelect: (station: MonitoringStation) => void;
   selectedStationId: string | null;
   onWaterLevelChange?: (level: number) => void;
+  depthPalette: DepthPaletteId;
+  onSaveRoute?: (route: SavedRoute) => void;
+  loadRouteRequest?: SavedRoute | null;
+  onLoadRouteConsumed?: () => void;
 }
 
 // Coordinates of flooding polygons near Yenisey River in Krasnoyarsk
@@ -298,6 +321,9 @@ const MARKERS_STORAGE_KEY = 'hydromap.navigationMarkers.v1';
 const LAST_ROUTE_STORAGE_KEY = 'hydromap.lastRoute.v1';
 const ROUTE_TILE_BUDGET = 80;
 const ROUTE_REBUILD_DEBOUNCE_MS = 220;
+// Assumed navigable depth (m) for cells covered by the rendered OSM water mask but not
+// resolved by the analytic depth model, so such open water stays passable for routing.
+const OSM_WATER_FALLBACK_DEPTH_M = 3;
 
 const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
   { progress: 0.0, elevation: 243.0 },
@@ -1013,31 +1039,11 @@ const WaterOverlayClass = L.TileLayer.extend({
         return channelDepthCache[pixelIndex];
       };
 
+      const depthPaletteRef = this.options.depthPaletteRef;
+      const activePalette: DepthPaletteId =
+        depthPaletteRef && depthPaletteRef.current ? depthPaletteRef.current : 'classic';
       const getWaterColorByDepth = (depth: number): [number, number, number] => {
-        if (!shouldRenderDepth) {
-          return [37, 99, 235];
-        }
-        const safeDepth = Math.max(0, Number.isFinite(depth) ? depth : 0);
-        const shoal: [number, number, number] = [153, 233, 255];
-        const blue: [number, number, number] = [37, 99, 235];
-        const deepBlue: [number, number, number] = [15, 43, 143];
-        if (safeDepth <= 2) {
-          return shoal;
-        }
-        if (safeDepth <= 8) {
-          const t = (safeDepth - 2) / 6;
-          return [
-            Math.round(shoal[0] + (blue[0] - shoal[0]) * t),
-            Math.round(shoal[1] + (blue[1] - shoal[1]) * t),
-            Math.round(shoal[2] + (blue[2] - shoal[2]) * t)
-          ];
-        }
-        const t = Math.max(0, Math.min(1, (safeDepth - 8) / 12));
-        return [
-          Math.round(blue[0] + (deepBlue[0] - blue[0]) * t),
-          Math.round(blue[1] + (deepBlue[1] - blue[1]) * t),
-          Math.round(blue[2] + (deepBlue[2] - blue[2]) * t)
-        ];
+        return getDepthColor(depth, activePalette, shouldRenderDepth);
       };
 
       const pixelFloodPass = (pixelIndex: number): boolean => {
@@ -1974,7 +1980,11 @@ export default function HydroMap({
   stations,
   onStationSelect,
   selectedStationId,
-  onWaterLevelChange
+  onWaterLevelChange,
+  depthPalette,
+  onSaveRoute,
+  loadRouteRequest,
+  onLoadRouteConsumed
 }: HydroMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -1987,6 +1997,8 @@ export default function HydroMap({
   const flowGroupRef = useRef<L.LayerGroup | null>(null);
   const navMarkersGroupRef = useRef<L.LayerGroup | null>(null);
   const routeLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const swampGroupRef = useRef<L.LayerGroup | null>(null);
+  const glacierGroupRef = useRef<L.LayerGroup | null>(null);
 
   const [hoverInfo, setHoverInfo] = useState<{
     lat: number;
@@ -2002,14 +2014,23 @@ export default function HydroMap({
   const relativeWaterLevel = waterState.currentLevel - NORMAL_GAUGE_LEVEL;
   const [navigationMarkers, setNavigationMarkers] = useState<NavigationMarker[]>([]);
   const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>('start');
-  const [routeResult, setRouteResult] = useState<WaterRouteResult | null>(null);
+  const [routesByMode, setRoutesByMode] = useState<Partial<Record<RouteMode, WaterRouteResult>>>({});
+  const [selectedRouteMode, setSelectedRouteMode] = useState<RouteMode | null>(null);
+  const [blowerMode, setBlowerMode] = useState<BlowerMode>('off');
+  const [windMps, setWindMps] = useState<number | null>(null);
+  const [windStatus, setWindStatus] = useState<'idle' | 'loading' | 'ok' | 'unavailable'>('idle');
+  const [overlayStatus, setOverlayStatus] = useState<'idle' | 'loading' | 'ok' | 'unavailable'>('idle');
   const [routeError, setRouteError] = useState<string | null>(null);
   const [routeStatus, setRouteStatus] = useState<'idle' | 'building' | 'ready'>('idle');
   const navigationMarkersRef = useRef<NavigationMarker[]>([]);
   const routeSelectionModeRef = useRef<RouteSelectionMode>('start');
+  const blowerModeRef = useRef<BlowerMode>('off');
   const waterTileStoreRef = useRef<WaterTileStore>(new WaterTileStore());
   const routeRequestIdRef = useRef(0);
   const routeDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const depthPaletteRef = useRef<DepthPaletteId>(depthPalette);
+  const overlayFetchRef = useRef(0);
+  const boat = DEFAULT_BOAT;
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
@@ -2038,17 +2059,19 @@ export default function HydroMap({
     }
   }, []);
 
+  // Restored markers trigger an automatic recompute, so we do not persist geometry here.
+
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as WaterRouteResult;
-      if (!parsed || !Array.isArray(parsed.coordinates)) return;
-      setRouteResult(parsed);
-    } catch (_err) {
-      // Keep startup resilient if storage is malformed.
+    depthPaletteRef.current = depthPalette;
+    const waterOverlay = waterOverlayRef.current as any;
+    if (waterOverlay && layersRef.current.water) {
+      waterOverlay.redrawInPlace(true);
     }
-  }, []);
+  }, [depthPalette]);
+
+  useEffect(() => {
+    blowerModeRef.current = blowerMode;
+  }, [blowerMode]);
 
   useEffect(() => {
     try {
@@ -2151,6 +2174,13 @@ export default function HydroMap({
     return { passable: true, surface: 'river' };
   }, []);
 
+  // Local depth model (meters) used both for routing cost and segment enrichment.
+  const sampleDepth = useCallback((lat: number, lng: number): number => {
+    const attrs = getWaterBodyAttributes(lat, lng, levelsByBodyRef.current);
+    if (!attrs || !attrs.isWater) return 0;
+    return Math.max(0, Number.isFinite(attrs.depth) ? attrs.depth : 0);
+  }, []);
+
   const addNavigationMarker = useCallback((
     lat: number,
     lng: number,
@@ -2194,7 +2224,8 @@ export default function HydroMap({
 
   const clearRouteSelection = useCallback(() => {
     setNavigationMarkers([]);
-    setRouteResult(null);
+    setRoutesByMode({});
+    setSelectedRouteMode(null);
     setRouteError(null);
     setRouteStatus('idle');
     setRouteSelectionMode('start');
@@ -2278,7 +2309,8 @@ export default function HydroMap({
 
     if (!startMarker || !finishMarker) {
       routeRequestIdRef.current++;
-      setRouteResult(null);
+      setRoutesByMode({});
+      setSelectedRouteMode(null);
       setRouteError(null);
       setRouteStatus('idle');
       return;
@@ -2286,7 +2318,8 @@ export default function HydroMap({
 
     if (!layers.water) {
       routeRequestIdRef.current++;
-      setRouteResult(null);
+      setRoutesByMode({});
+      setSelectedRouteMode(null);
       setRouteError('Включите слой воды для построения водного маршрута');
       setRouteStatus('idle');
       return;
@@ -2298,6 +2331,15 @@ export default function HydroMap({
     const requestId = ++routeRequestIdRef.current;
     setRouteStatus('building');
     setRouteError(null);
+
+    // The overlay's "second layer" filled water = OSM water mask (the seed) grown by
+    // the flood simulation. So routing navigates that SAME filled area: a cell is water
+    // when the simulated depth model floods it, OR when the underlying rendered water
+    // mask covers it. The simulated part makes the route react to the water level.
+    const isSimulatedWater = (lat: number, lng: number) => {
+      const attrs = getWaterBodyAttributes(lat, lng, levelsByBodyRef.current);
+      return Boolean(attrs && attrs.isWater && attrs.depth > 0);
+    };
 
     routeDebounceRef.current = setTimeout(() => {
       void (async () => {
@@ -2324,55 +2366,213 @@ export default function HydroMap({
           return;
         }
 
-        const startWater = await store.sample(start[0], start[1], routingZoom);
-        const endWater = await store.sample(end[0], end[1], routingZoom);
+        // Navigable water = the filled water shown on the map: simulated flood OR the
+        // rendered OSM water mask that seeds it.
+        const isWater = (lat: number, lng: number) =>
+          isSimulatedWater(lat, lng) || store.sampleLoaded(lat, lng, routingZoom) === true;
+
+        // Routing depth: prefer the simulated depth; where only the OSM mask covers a
+        // cell (analytic model returns 0) assume a navigable default so the cell is not
+        // wrongly treated as too shallow / impassable.
+        const sampleRouteDepth = (lat: number, lng: number) => {
+          const simulated = sampleDepth(lat, lng);
+          if (simulated > 0) return simulated;
+          return store.sampleLoaded(lat, lng, routingZoom) === true ? OSM_WATER_FALLBACK_DEPTH_M : 0;
+        };
+
+        const startOsm = await store.sample(start[0], start[1], routingZoom);
+        const endOsm = await store.sample(end[0], end[1], routingZoom);
         if (routeRequestIdRef.current !== requestId) {
           return;
         }
-        if (startWater === false) {
-          setRouteResult(null);
+        const startOnWater = startOsm === true || isSimulatedWater(start[0], start[1]);
+        const endOnWater = endOsm === true || isSimulatedWater(end[0], end[1]);
+        if (!startOnWater) {
+          setRoutesByMode({});
+          setSelectedRouteMode(null);
           setRouteError(`Точка "${startMarker.name}" находится вне водной глади`);
           setRouteStatus('idle');
           return;
         }
-        if (endWater === false) {
-          setRouteResult(null);
+        if (!endOnWater) {
+          setRoutesByMode({});
+          setSelectedRouteMode(null);
           setRouteError(`Точка "${finishMarker.name}" находится вне водной глади`);
           setRouteStatus('idle');
           return;
         }
 
-        const result = findAutomaticWaterRoute({
-          start,
-          end,
-          routingZoom,
-          corridorCenterline,
-          isWater: (lat, lng) => store.sampleLoaded(lat, lng, routingZoom) === true,
-          classifySurface: (lat, lng) => classifyPoint(lat, lng).surface
-        });
+        const blowerConfig = BLOWER_CONFIGS[blowerModeRef.current];
+        const modes: RouteMode[] = ['fast', 'economy', 'shortest', 'safe'];
+        const classifySurface = (lat: number, lng: number) => classifyPoint(lat, lng).surface;
+
+        const nextRoutes: Partial<Record<RouteMode, WaterRouteResult>> = {};
+        for (const mode of modes) {
+          const result = findAutomaticWaterRoute({
+            start,
+            end,
+            routingZoom,
+            corridorCenterline,
+            isWater,
+            classifySurface,
+            sampleDepth: sampleRouteDepth,
+            mode,
+            blower: blowerConfig
+          });
+          if (result) {
+            nextRoutes[mode] = result;
+          }
+        }
 
         if (routeRequestIdRef.current !== requestId) {
           return;
         }
 
-        if (!result) {
-          setRouteResult(null);
-          setRouteError('Маршрут по воде между выбранными точками не найден');
+        const builtModes = modes.filter((mode) => nextRoutes[mode]);
+        if (builtModes.length === 0) {
+          setRoutesByMode({});
+          setSelectedRouteMode(null);
+          setRouteError(
+            blowerConfig.allowHard
+              ? 'Маршрут по воде между выбранными точками не найден'
+              : 'Без поддува проходимый маршрут не найден — попробуйте включить поддув'
+          );
           setRouteStatus('idle');
           return;
         }
 
-        setRouteResult(result);
+        setRoutesByMode(nextRoutes);
+        setSelectedRouteMode((prev) =>
+          prev && nextRoutes[prev] ? prev : builtModes[0]
+        );
         setRouteError(null);
         setRouteStatus('ready');
-        try {
-          localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(result));
-        } catch (_err) {
-          // Keep persistence best-effort.
-        }
       })();
     }, ROUTE_REBUILD_DEBOUNCE_MS);
-  }, [navigationMarkers, classifyPoint, layers.water]);
+  }, [
+    navigationMarkers,
+    classifyPoint,
+    sampleDepth,
+    layers.water,
+    blowerMode,
+    waterState.levelsByBody,
+    waterState.currentLevel
+  ]);
+
+  const blowerConfig = BLOWER_CONFIGS[blowerMode];
+
+  // Metrics + warnings derive from the raw routes, the boat profile, blower and live wind.
+  const computedRoutes = useMemo<ComputedRoute[]>(() => {
+    const modes: RouteMode[] = ['fast', 'economy', 'shortest', 'safe'];
+    const list: ComputedRoute[] = [];
+    for (const mode of modes) {
+      const result = routesByMode[mode];
+      if (!result) continue;
+      const metrics = computeRouteMetrics(result, mode, blowerConfig, boat);
+      const warnings = buildWarnings(metrics, result, windMps, boat);
+      list.push({ mode, result, metrics, warnings });
+    }
+    return list;
+  }, [routesByMode, blowerConfig, boat, windMps]);
+
+  const dataSources = useMemo(
+    () =>
+      summarizeDataSources({
+        dataSources: overlayStatus === 'ok' ? ['Overpass'] : [],
+        weatherWindMps: windMps
+      }),
+    [overlayStatus, windMps]
+  );
+
+  const selectedComputed = useMemo(
+    () => computedRoutes.find((route) => route.mode === selectedRouteMode) ?? null,
+    [computedRoutes, selectedRouteMode]
+  );
+
+  // Live wind for the route start point (Open-Meteo). No fabricated fallback.
+  useEffect(() => {
+    const startMarker = navigationMarkers.find((item) => item.type === 'start');
+    if (!startMarker) {
+      setWindStatus('idle');
+      setWindMps(null);
+      return;
+    }
+    let cancelled = false;
+    setWindStatus('loading');
+    fetchWindFromOpenMeteo(startMarker.lat, startMarker.lng)
+      .then((point) => {
+        if (cancelled) return;
+        if (point) {
+          setWindMps(point.windSpeedMps);
+          setWindStatus('ok');
+        } else {
+          setWindMps(null);
+          setWindStatus('unavailable');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setWindMps(null);
+        setWindStatus('unavailable');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [navigationMarkers]);
+
+  // Persist the selected route geometry (best-effort, single latest route).
+  useEffect(() => {
+    if (!selectedComputed) return;
+    try {
+      localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(selectedComputed.result));
+    } catch (_err) {
+      // best-effort
+    }
+  }, [selectedComputed]);
+
+  // Apply a saved route loaded from the sidebar: restore markers + blower, fit bounds.
+  useEffect(() => {
+    if (!loadRouteRequest) return;
+    setBlowerMode(loadRouteRequest.blowerMode);
+    setNavigationMarkers(loadRouteRequest.markers);
+    setSelectedRouteMode(loadRouteRequest.mode);
+    const map = mapRef.current;
+    const coords = loadRouteRequest.result?.coordinates;
+    if (map && Array.isArray(coords) && coords.length > 1) {
+      try {
+        map.fitBounds(L.latLngBounds(coords as L.LatLngExpression[]), { padding: [40, 40] });
+      } catch (_err) {
+        // ignore invalid bounds
+      }
+    }
+    onLoadRouteConsumed?.();
+  }, [loadRouteRequest, onLoadRouteConsumed]);
+
+  const handleSaveRoute = useCallback(() => {
+    if (!selectedComputed || !onSaveRoute) return;
+    const startMarker = navigationMarkersRef.current.find((m) => m.type === 'start');
+    const finishMarker = navigationMarkersRef.current.find((m) => m.type === 'finish');
+    const defaultName =
+      startMarker && finishMarker
+        ? `${startMarker.name} → ${finishMarker.name}`
+        : `Маршрут ${new Date().toLocaleString('ru-RU')}`;
+    const name = window.prompt('Название маршрута', defaultName);
+    if (!name) return;
+    const saved: SavedRoute = {
+      id: `route-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      name,
+      createdAt: new Date().toISOString(),
+      mode: selectedComputed.mode,
+      blowerMode,
+      distanceKm: selectedComputed.result.distanceKm,
+      markers: navigationMarkersRef.current,
+      result: selectedComputed.result,
+      metrics: selectedComputed.metrics,
+      warnings: selectedComputed.warnings,
+      dataSources
+    };
+    onSaveRoute(saved);
+  }, [selectedComputed, onSaveRoute, blowerMode, dataSources]);
 
   // Initialize Map
   useEffect(() => {
@@ -2466,6 +2666,8 @@ export default function HydroMap({
     iceGroupRef.current = L.layerGroup().addTo(map);
     flowGroupRef.current = L.layerGroup().addTo(map);
     navMarkersGroupRef.current = L.layerGroup().addTo(map);
+    swampGroupRef.current = L.layerGroup().addTo(map);
+    glacierGroupRef.current = L.layerGroup().addTo(map);
     routeLayerGroupRef.current = L.layerGroup().addTo(map);
 
     // Persistent Water Overlay
@@ -2474,6 +2676,7 @@ export default function HydroMap({
       crossOrigin: 'anonymous',
       opacity: layers.water ? 1.0 : 0.0,
       levelsByBodyRef: levelsByBodyRef,
+      depthPaletteRef: depthPaletteRef,
       tileCanvasCacheRef: tileCanvasCacheRef,
       demTileStoreRef: demTileStoreRef,
       mapRef: mapRef,
@@ -2720,36 +2923,138 @@ export default function HydroMap({
 
   useEffect(() => {
     if (!routeLayerGroupRef.current) return;
-    routeLayerGroupRef.current.clearLayers();
+    const group = routeLayerGroupRef.current;
+    group.clearLayers();
 
-    if (!routeResult) {
+    if (computedRoutes.length === 0) {
       return;
     }
 
-    L.polyline(routeResult.coordinates, {
-      color: '#1d4ed8',
-      weight: 5,
-      opacity: 0.85
-    }).addTo(routeLayerGroupRef.current!);
-
-    routeResult.segments.forEach((segment) => {
-      L.polyline([segment.from, segment.to], {
-        color: getSurfaceColor(segment.surface),
-        weight: 3,
-        opacity: 0.95
-      })
-        .bindPopup(
-          `<b>Тип поверхности:</b> ${segment.surface}<br/><b>Длина:</b> ${segment.distanceKm.toFixed(2)} км`
-        )
-        .addTo(routeLayerGroupRef.current!);
+    // Draw non-selected routes first (thin, dimmed), so the selected one stays on top.
+    const ordered = [...computedRoutes].sort((a, b) => {
+      const aSel = a.mode === selectedRouteMode ? 1 : 0;
+      const bSel = b.mode === selectedRouteMode ? 1 : 0;
+      return aSel - bSel;
     });
-  }, [routeResult]);
+
+    ordered.forEach((route) => {
+      const isSelected = route.mode === selectedRouteMode;
+      const meta = ROUTE_MODE_META[route.mode];
+      const line = L.polyline(route.result.coordinates, {
+        color: meta.color,
+        weight: isSelected ? 6 : 3,
+        opacity: isSelected ? 0.95 : 0.45,
+        dashArray: isSelected ? undefined : '6, 8'
+      }).addTo(group);
+      line.on('click', () => setSelectedRouteMode(route.mode));
+      line.bindTooltip(`${meta.label}: ${route.result.distanceKm.toFixed(2)} км`, {
+        sticky: true
+      });
+
+      // Highlight dangerous sections on the selected route.
+      if (isSelected) {
+        route.result.segments.forEach((segment) => {
+          if (segment.dangerous || segment.blocked) {
+            L.polyline([segment.from, segment.to], {
+              color: segment.blocked ? '#dc2626' : '#f59e0b',
+              weight: 8,
+              opacity: 0.9
+            })
+              .bindPopup(
+                `<b>${segment.blocked ? 'Запрещённый участок (< 0.2 м)' : 'Опасный участок (< 0.5 м)'}</b>` +
+                  `<br/>Поверхность: ${segment.surface}` +
+                  `<br/>Глубина: ${(segment.avgDepthM ?? 0).toFixed(2)} м`
+              )
+              .addTo(group);
+          }
+        });
+      }
+    });
+  }, [computedRoutes, selectedRouteMode]);
 
   // Sync Shipping and Krasnoyarsk GES Layers
   useEffect(() => {
     if (flowGroupRef.current) flowGroupRef.current.clearLayers();
     // GES map info is intentionally hidden.
   }, [layers.shipping, waterState.isGesGatesOpen, waterState.gesDischargeRate, waterState.currentLevel]);
+
+  // Fetch + draw OSM wetlands (swamps) and glaciers via Overpass for the current view.
+  const refreshNaturalOverlays = useCallback(async () => {
+    const map = mapRef.current;
+    if (!map) return;
+    const wantSwamps = layersRef.current.swamps;
+    const wantGlaciers = layersRef.current.glaciers;
+    if (!wantSwamps && !wantGlaciers) {
+      swampGroupRef.current?.clearLayers();
+      glacierGroupRef.current?.clearLayers();
+      setOverlayStatus('idle');
+      return;
+    }
+    // Overpass returns too much data at low zoom; only query closer views.
+    if (map.getZoom() < 7) {
+      return;
+    }
+    const bounds = map.getBounds();
+    const fetchId = ++overlayFetchRef.current;
+    setOverlayStatus('loading');
+    const result = await fetchOsmNaturalOverlays({
+      north: bounds.getNorth(),
+      south: bounds.getSouth(),
+      east: bounds.getEast(),
+      west: bounds.getWest()
+    });
+    if (fetchId !== overlayFetchRef.current) return;
+    if (!result) {
+      setOverlayStatus('unavailable');
+      return;
+    }
+    setOverlayStatus('ok');
+
+    if (swampGroupRef.current) {
+      swampGroupRef.current.clearLayers();
+      if (wantSwamps) {
+        result.swamps.forEach((poly) => {
+          L.polygon(poly, {
+            color: '#000000',
+            weight: 1.5,
+            fillColor: '#6b7d3a',
+            fillOpacity: 0.45
+          })
+            .bindPopup('Болото (OSM natural=wetland)')
+            .addTo(swampGroupRef.current!);
+        });
+      }
+    }
+
+    if (glacierGroupRef.current) {
+      glacierGroupRef.current.clearLayers();
+      if (wantGlaciers) {
+        result.glaciers.forEach((poly) => {
+          L.polygon(poly, {
+            color: '#38bdf8',
+            weight: 2,
+            fillColor: '#ffffff',
+            fillOpacity: 0.7
+          })
+            .bindPopup('Ледник (OSM natural=glacier)')
+            .addTo(glacierGroupRef.current!);
+        });
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    void refreshNaturalOverlays();
+    const handler = () => {
+      void refreshNaturalOverlays();
+    };
+    map.on('moveend', handler);
+    return () => {
+      map.off('moveend', handler);
+    };
+  }, [layers.swamps, layers.glaciers, refreshNaturalOverlays]);
 
   // Zoom control triggers
   const handleZoomIn = () => mapRef.current?.zoomIn();
@@ -2831,9 +3136,9 @@ export default function HydroMap({
                 </div>
               ) : routeError ? (
                 <div className="text-rose-600 font-semibold">{routeError}</div>
-              ) : routeResult ? (
+              ) : selectedComputed ? (
                 <div className="text-emerald-600 font-semibold">
-                  Водный маршрут: {routeResult.distanceKm.toFixed(2)} км
+                  {ROUTE_MODE_META[selectedComputed.mode].label}: {selectedComputed.result.distanceKm.toFixed(2)} км
                 </div>
               ) : (
                 <div className="text-slate-400">
@@ -2868,8 +3173,8 @@ export default function HydroMap({
       </div>
 
       {/* 3. NAVIGATION BUTTONS (Yandex Maps Clean White Style) */}
-      <div className="absolute top-4 right-4 flex flex-col gap-2 z-20">
-        <div className="bg-white border border-slate-200 rounded-xl shadow-md p-2.5 w-[220px]">
+      <div className="absolute top-4 right-4 flex flex-col gap-2 z-20 w-[260px] max-h-[calc(100%-2rem)] overflow-y-auto">
+        <div className="bg-white border border-slate-200 rounded-xl shadow-md p-2.5">
           <div className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider mb-2">
             Водный навигатор
           </div>
@@ -2897,6 +3202,27 @@ export default function HydroMap({
               Финиш
             </button>
           </div>
+
+          {/* Blower (поддув) toggle — actually changes route passability */}
+          <div className="mb-2">
+            <div className="text-[9px] font-bold uppercase text-slate-400 mb-1">Режим хода</div>
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg">
+              {(['off', 'on'] as BlowerMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  onClick={() => setBlowerMode(mode)}
+                  className={`py-1 text-center rounded-md text-[10px] font-bold transition-all ${
+                    blowerMode === mode
+                      ? 'bg-white text-blue-600 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  {BLOWER_CONFIGS[mode].label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <button
             onClick={clearRouteSelection}
             className="w-full px-2 py-1.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
@@ -2908,6 +3234,19 @@ export default function HydroMap({
             Активный режим: {routeSelectionMode === 'start' ? 'старт' : routeSelectionMode === 'finish' ? 'финиш' : 'авто'}
           </div>
         </div>
+
+        {(computedRoutes.length > 0 || routeStatus === 'building') && (
+          <RouteCards
+            routes={computedRoutes}
+            selectedMode={selectedRouteMode}
+            onSelect={setSelectedRouteMode}
+            onSave={onSaveRoute ? handleSaveRoute : undefined}
+            isBuilding={routeStatus === 'building'}
+            windMps={windMps}
+            windStatus={windStatus}
+            dataSources={dataSources}
+          />
+        )}
 
         <div className="flex flex-col bg-white border border-slate-200 rounded-xl shadow-md overflow-hidden">
           <button 

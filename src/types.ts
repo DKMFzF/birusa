@@ -48,7 +48,12 @@ export interface MapLayerConfig {
   shipping: boolean; // фарватер, судоходные знаки
   stations: boolean; // гидропосты мониторинга
   depth: boolean; // GEBCO/Рельеф дна
+  swamps: boolean; // болота (OSM natural=wetland)
+  glaciers: boolean; // ледники (OSM natural=glacier)
 }
+
+// Selectable color scheme for the water depth overlay.
+export type DepthPaletteId = 'classic' | 'navigator';
 
 export type NavigationMarkerType = 'start' | 'finish' | 'via' | 'graphNode';
 
@@ -86,6 +91,13 @@ export interface SurfaceSegment {
   to: [number, number];
   surface: SurfaceType;
   distanceKm: number;
+  // Enriched routing metadata (optional for backward compatibility).
+  avgDepthM?: number;
+  dangerous?: boolean; // depth < 0.5 m
+  blocked?: boolean; // depth < 0.2 m (route forbidden)
+  hardSurface?: boolean; // shoal / flooded bank requiring blower
+  planingPossible?: boolean;
+  riskScore?: number;
 }
 
 export interface WaterRouteResult {
@@ -93,4 +105,77 @@ export interface WaterRouteResult {
   coordinates: [number, number][];
   distanceKm: number;
   segments: SurfaceSegment[];
+}
+
+// ---- Multi-mode routing, blower and boat profiles ----
+
+export type RouteMode = 'fast' | 'economy' | 'shortest' | 'safe';
+
+export type BlowerMode = 'off' | 'on';
+
+export interface BlowerConfig {
+  mode: BlowerMode;
+  label: string;
+  kLoad: number; // extra fuel factor when blower (поддув) is on
+  allowHard: boolean; // whether hard surfaces (shoals/flooded banks) may be traversed
+}
+
+export interface BoatProfile {
+  name: string;
+  tankLiters: number;
+  baseFuelLitersPerKm: number;
+  reserveRatio: number; // mandatory fuel reserve as a fraction of tank
+}
+
+export interface RouteMetrics {
+  distanceKm: number;
+  timeHours: number;
+  fuelLiters: number;
+  fuelLeftLiters: number;
+  rangeKm: number;
+  riskScore: number;
+  dangerousSegmentsCount: number;
+  blockedSegmentsCount: number;
+}
+
+export type RouteWarningType =
+  | 'low_fuel'
+  | 'high_risk'
+  | 'shoal'
+  | 'rocks'
+  | 'planing_loss'
+  | 'strong_wind';
+
+export interface RouteWarning {
+  type: RouteWarningType;
+  severity: 'warning' | 'critical';
+  message: string;
+}
+
+export interface MultiRouteComputation {
+  dataSources: string[];
+  weatherWindMps: number | null;
+}
+
+// A fully computed route for one mode, ready for display in a card.
+export interface ComputedRoute {
+  mode: RouteMode;
+  result: WaterRouteResult;
+  metrics: RouteMetrics | null;
+  warnings: RouteWarning[];
+}
+
+// A route persisted by the user (JSON / localStorage).
+export interface SavedRoute {
+  id: string;
+  name: string;
+  createdAt: string;
+  mode: RouteMode;
+  blowerMode: BlowerMode;
+  distanceKm: number;
+  markers: NavigationMarker[];
+  result: WaterRouteResult;
+  metrics: RouteMetrics | null;
+  warnings: RouteWarning[];
+  dataSources?: string[];
 }

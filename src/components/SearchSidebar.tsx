@@ -1,29 +1,32 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { 
   WaterLevelState, 
   IceState, 
   WeatherData, 
   MapLayerConfig, 
   MapViewType, 
-  MonitoringStation 
+  MonitoringStation,
+  DepthPaletteId,
+  SavedRoute
 } from '../types';
+import { DEPTH_PALETTES } from '../utils/depthPalettes';
+import { ROUTE_MODE_META } from '../utils/routeModes';
 import { 
   Layers, 
   Sliders, 
   MapPin, 
   Waves, 
   Snowflake, 
-  Wind, 
   Thermometer, 
-  Sun, 
-  Map, 
-  AlertTriangle, 
-  ArrowUp, 
-  ArrowDown, 
-  X,
-  XCircle,
-  HelpCircle,
-  TrendingUp
+  TrendingUp,
+  Route as RouteIcon,
+  Palette,
+  Trees,
+  Mountain,
+  Download,
+  Upload,
+  Trash2,
+  XCircle
 } from 'lucide-react';
 
 interface SearchSidebarProps {
@@ -40,6 +43,13 @@ interface SearchSidebarProps {
   stations: MonitoringStation[];
   selectedStation: MonitoringStation | null;
   onStationSelect: (station: MonitoringStation | null) => void;
+  depthPalette: DepthPaletteId;
+  setDepthPalette: (id: DepthPaletteId) => void;
+  savedRoutes: SavedRoute[];
+  onLoadSavedRoute: (route: SavedRoute) => void;
+  onDeleteSavedRoute: (id: string) => void;
+  onExportSavedRoutes: () => void;
+  onImportSavedRoutes: (file: File) => void;
 }
 
 const SEARCH_SUGGESTIONS = [
@@ -63,9 +73,17 @@ export default function SearchSidebar({
   setViewType,
   stations,
   selectedStation,
-  onStationSelect
+  onStationSelect,
+  depthPalette,
+  setDepthPalette,
+  savedRoutes,
+  onLoadSavedRoute,
+  onDeleteSavedRoute,
+  onExportSavedRoutes,
+  onImportSavedRoutes
 }: SearchSidebarProps) {
-  const [activeTab, setActiveTab] = useState<'layers' | 'settings'>('layers');
+  const [activeTab, setActiveTab] = useState<'layers' | 'settings' | 'savedRoutes'>('layers');
+  const importInputRef = useRef<HTMLInputElement>(null);
   const BASE_SCENARIO_LEVEL = -400;
   const relativeWaterLevel = waterState.currentLevel - BASE_SCENARIO_LEVEL;
 
@@ -99,6 +117,16 @@ export default function SearchSidebar({
           }`}
         >
           <Sliders size={14} /> Симуляция
+        </button>
+        <button
+          onClick={() => setActiveTab('savedRoutes')}
+          className={`flex-1 py-3 text-xs font-bold border-b-2 transition-all flex items-center justify-center gap-1.5 ${
+            activeTab === 'savedRoutes'
+              ? 'border-blue-500 text-blue-600 bg-blue-50/20'
+              : 'border-transparent text-slate-400 hover:text-slate-600'
+          }`}
+        >
+          <RouteIcon size={14} /> Маршруты
         </button>
       </div>
 
@@ -182,9 +210,177 @@ export default function SearchSidebar({
                   </div>
                 </label>
 
+                <label className="flex items-center gap-3 cursor-pointer group">
+                  <input
+                    type="checkbox"
+                    checked={layers.swamps}
+                    onChange={() => toggleLayer('swamps')}
+                    className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-700 group-hover:text-blue-500 flex items-center gap-1">
+                      <Trees size={12} className="text-[#6b7d3a]" /> Болота (OSM)
+                    </div>
+                    <div className="text-[10px] text-slate-400">Болотный цвет с чёрной обводкой (natural=wetland)</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-3 cursor-pointer group">
+                  <input
+                    type="checkbox"
+                    checked={layers.glaciers}
+                    onChange={() => toggleLayer('glaciers')}
+                    className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-700 group-hover:text-blue-500 flex items-center gap-1">
+                      <Mountain size={12} className="text-sky-400" /> Ледники (OSM)
+                    </div>
+                    <div className="text-[10px] text-slate-400">Белый цвет с голубой обводкой (natural=glacier)</div>
+                  </div>
+                </label>
+
               </div>
             </div>
 
+            {/* Depth palette selector */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide flex items-center gap-1">
+                <Palette size={13} /> Расцветка глубины
+              </div>
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-100 space-y-2">
+                {DEPTH_PALETTES.map((palette) => (
+                  <label
+                    key={palette.id}
+                    className="flex items-start gap-2.5 cursor-pointer group"
+                  >
+                    <input
+                      type="radio"
+                      name="depthPalette"
+                      checked={depthPalette === palette.id}
+                      onChange={() => setDepthPalette(palette.id)}
+                      className="mt-0.5 w-4 h-4 text-blue-600 border-slate-300 focus:ring-blue-500"
+                    />
+                    <div className="flex-1">
+                      <div className="text-xs font-bold text-slate-700 group-hover:text-blue-500">
+                        {palette.label}
+                      </div>
+                      <div className="text-[10px] text-slate-400">{palette.description}</div>
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {palette.legend.map((stop) => (
+                          <span
+                            key={stop.label}
+                            className="flex items-center gap-1 text-[9px] text-slate-500"
+                          >
+                            <span
+                              className="inline-block w-2.5 h-2.5 rounded-sm border border-slate-200"
+                              style={{ backgroundColor: stop.color }}
+                            />
+                            {stop.label}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+          </div>
+        )}
+
+        {/* TAB: SAVED ROUTES */}
+        {activeTab === 'savedRoutes' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide">
+                Сохранённые маршруты
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">{savedRoutes.length}</span>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                onClick={onExportSavedRoutes}
+                disabled={savedRoutes.length === 0}
+                className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50 transition-colors"
+              >
+                <Download size={12} /> Экспорт JSON
+              </button>
+              <button
+                onClick={() => importInputRef.current?.click()}
+                className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+              >
+                <Upload size={12} /> Импорт JSON
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onImportSavedRoutes(file);
+                  e.target.value = '';
+                }}
+              />
+            </div>
+
+            {savedRoutes.length === 0 ? (
+              <div className="text-[11px] text-slate-400 leading-relaxed bg-slate-50 border border-slate-100 rounded-xl p-3">
+                Постройте маршрут на карте и нажмите «Сохранить маршрут», чтобы он появился здесь.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {savedRoutes.map((route) => (
+                  <div
+                    key={route.id}
+                    className="bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        onClick={() => onLoadSavedRoute(route)}
+                        className="text-left flex-1 group"
+                      >
+                        <div className="text-xs font-bold text-slate-800 group-hover:text-blue-600 line-clamp-2">
+                          {route.name}
+                        </div>
+                        <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-500">
+                          <span
+                            className="flex items-center gap-1 font-bold"
+                            style={{ color: ROUTE_MODE_META[route.mode].color }}
+                          >
+                            <span
+                              className="inline-block w-2 h-2 rounded-full"
+                              style={{ backgroundColor: ROUTE_MODE_META[route.mode].color }}
+                            />
+                            {ROUTE_MODE_META[route.mode].label}
+                          </span>
+                          <span className="font-mono">{route.distanceKm.toFixed(2)} км</span>
+                          <span>{route.blowerMode === 'on' ? 'с поддувом' : 'без поддува'}</span>
+                        </div>
+                        <div className="text-[9px] text-slate-400 mt-0.5">
+                          {new Date(route.createdAt).toLocaleString('ru-RU')}
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => onDeleteSavedRoute(route.id)}
+                        className="text-slate-300 hover:text-rose-500 transition-colors shrink-0"
+                        title="Удалить маршрут"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                    {route.warnings.length > 0 && (
+                      <div className="mt-1.5 pt-1.5 border-t border-slate-100 text-[10px] text-amber-600">
+                        {route.warnings.length} предупреждени
+                        {route.warnings.length === 1 ? 'е' : route.warnings.length < 5 ? 'я' : 'й'}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

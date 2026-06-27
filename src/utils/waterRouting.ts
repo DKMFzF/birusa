@@ -1,4 +1,5 @@
-import { SurfaceSegment, SurfaceType, WaterRouteResult } from '../types';
+import { BlowerConfig, RouteMode, SurfaceSegment, SurfaceType, WaterRouteResult } from '../types';
+import { getEdgeWeight, normalizeSurfaceProfile } from './routeModes';
 
 export interface WaterPointClassification {
   passable: boolean;
@@ -22,6 +23,28 @@ export interface AutomaticWaterRouteOptions {
   snapRadiusPx?: number;
   // Safety bound on explored cells.
   maxVisited?: number;
+  // Routing mode (changes edge cost: time / fuel / distance / risk).
+  mode?: RouteMode;
+  // Blower configuration (changes passability of hard surfaces).
+  blower?: BlowerConfig;
+  // Local depth (meters) at a coordinate, used for cost + segment enrichment.
+  sampleDepth?: (lat: number, lng: number) => number;
+}
+
+// Lower-bound heuristic weight (per km) so A* stays directed for distance-like
+// costs, while risk-based "safe" routing falls back to Dijkstra (weight 0).
+function modeHeuristicWeightPerKm(mode: RouteMode): number {
+  switch (mode) {
+    case 'fast':
+      return 1 / 60; // below 1/maxSpeed to remain admissible
+    case 'economy':
+      return 0.7;
+    case 'shortest':
+      return 1.0;
+    case 'safe':
+    default:
+      return 0;
+  }
 }
 
 function haversineKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
@@ -182,7 +205,15 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
     return [Math.floor(wx / step), Math.floor(wy / step)];
   };
 
+  const mode: RouteMode = options.mode ?? 'shortest';
+  const blower = options.blower;
+  const sampleDepth = options.sampleDepth;
+  const classifySurface = options.classifySurface;
+  const hWeightPerKm = modeHeuristicWeightPerKm(mode);
+  const modeAware = Boolean(blower && sampleDepth && classifySurface);
+
   const waterCache = new Map<number, boolean>();
+  const depthCache = new Map<number, number>();
   // Multiplier must exceed the max cell index on either axis (worldSize/step) to avoid key collisions.
   // worldSize <= 256 * 2^15, so 2^24 safely dominates cy for any supported zoom/step combo.
   const KEY_STRIDE = 16_777_216;
@@ -196,6 +227,17 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
     const [lat, lng] = cellToLatLng(cx, cy);
     const value = options.isWater(lat, lng);
     waterCache.set(key, value);
+    return value;
+  };
+  const depthForCell = (cx: number, cy: number): number => {
+    const key = cellKey(cx, cy);
+    const cached = depthCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const [lat, lng] = cellToLatLng(cx, cy);
+    const value = sampleDepth ? sampleDepth(lat, lng) : 0;
+    depthCache.set(key, value);
     return value;
   };
 
@@ -255,7 +297,7 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
   const cameFrom = new Map<number, number>();
   const closed = new Set<number>();
   const heap = new MinHeap();
-  heap.push(startKey, directDistanceKm);
+  heap.push(startKey, directDistanceKm * (hWeightPerKm || 1));
 
   const offsets = [
     [1, 0],
@@ -315,13 +357,24 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
         continue;
       }
 
-      const tentativeG =
-        currentG + haversineKm(currentLat, currentLng, neighborLat, neighborLng);
+      const distKm = haversineKm(currentLat, currentLng, neighborLat, neighborLng);
+      let stepCost = distKm;
+      if (modeAware && neighborKey !== endKey) {
+        const surface = classifySurface!(neighborLat, neighborLng);
+        const profile = normalizeSurfaceProfile(surface, depthForCell(nx, ny));
+        stepCost = getEdgeWeight(distKm, mode, blower!, profile);
+        if (!Number.isFinite(stepCost)) {
+          // Surface blocked for this blower config (e.g. hard surface / too shallow).
+          continue;
+        }
+      }
+
+      const tentativeG = currentG + stepCost;
       if (tentativeG < (gScore.get(neighborKey) ?? Number.POSITIVE_INFINITY)) {
         cameFrom.set(neighborKey, currentKey);
         gScore.set(neighborKey, tentativeG);
         cellOf.set(neighborKey, [nx, ny]);
-        const h = haversineKm(neighborLat, neighborLng, endCellLat, endCellLng);
+        const h = haversineKm(neighborLat, neighborLng, endCellLat, endCellLng) * hWeightPerKm;
         heap.push(neighborKey, tentativeG + h);
       }
     }
@@ -357,36 +410,39 @@ export function findAutomaticWaterRoute(options: AutomaticWaterRouteOptions): Wa
   const cellSizeKm = haversineKm(pxLat, pxLng, pxLat2, pxLng2);
   const coordinates = simplifyPath(rawCoordinates, Math.max(0.02, cellSizeKm * 0.75));
 
-  const classifySurface = options.classifySurface;
-  const segments: SurfaceSegment[] = [];
-  for (let i = 1; i < coordinates.length; i++) {
-    const from = coordinates[i - 1];
-    const to = coordinates[i];
+  const buildSegment = (
+    from: [number, number],
+    to: [number, number]
+  ): SurfaceSegment => {
     const midLat = (from[0] + to[0]) / 2;
     const midLng = (from[1] + to[1]) / 2;
     const surface: SurfaceType = classifySurface ? classifySurface(midLat, midLng) : 'river';
-    segments.push({
-      from,
-      to,
-      surface,
-      distanceKm: haversineKm(from[0], from[1], to[0], to[1])
-    });
+    const distanceKm = haversineKm(from[0], from[1], to[0], to[1]);
+    const segment: SurfaceSegment = { from, to, surface, distanceKm };
+    if (sampleDepth) {
+      const depthM = sampleDepth(midLat, midLng);
+      const profile = normalizeSurfaceProfile(surface, depthM);
+      segment.avgDepthM = depthM;
+      segment.dangerous = depthM < 0.5;
+      segment.blocked = depthM < 0.2;
+      segment.hardSurface = profile.hard;
+      segment.planingPossible = profile.planing;
+      segment.riskScore = profile.risk;
+    }
+    return segment;
+  };
+
+  const segments: SurfaceSegment[] = [];
+  for (let i = 1; i < coordinates.length; i++) {
+    segments.push(buildSegment(coordinates[i - 1], coordinates[i]));
   }
 
   if (!segments.length) {
-    const surface: SurfaceType = classifySurface ? classifySurface(startLat, startLng) : 'river';
     return {
       nodeIds: ['auto-start', 'auto-end'],
       coordinates: [options.start, options.end],
       distanceKm: directDistanceKm,
-      segments: [
-        {
-          from: options.start,
-          to: options.end,
-          surface,
-          distanceKm: directDistanceKm
-        }
-      ]
+      segments: [buildSegment(options.start, options.end)]
     };
   }
 
