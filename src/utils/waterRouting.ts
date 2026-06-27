@@ -27,6 +27,12 @@ export interface AutomaticWaterRouteOptions {
   mode?: RouteMode;
   // Blower configuration (changes passability of hard surfaces).
   blower?: BlowerConfig;
+  // Minimum depth (m) for passability — derived from boat draft / payload.
+  minDepthM?: number;
+  // Engine power factor relative to reference 280 hp.
+  speedFactor?: number;
+  // Mass/load speed factor (payload + fuel mass).
+  loadSpeedFactor?: number;
   // Local depth (meters) at a coordinate, used for cost + segment enrichment.
   sampleDepth?: (lat: number, lng: number) => number;
 }
@@ -314,6 +320,9 @@ function runWaterAStar(
   const modeAware = Boolean(options.blower && options.sampleDepth && options.classifySurface);
   const blower = options.blower;
   const classifySurface = options.classifySurface;
+  const minDepthM = options.minDepthM ?? 0.2;
+  const speedFactor = options.speedFactor ?? 1;
+  const loadSpeedFactor = options.loadSpeedFactor ?? 1;
   const hWeightPerKm = modeHeuristicWeightPerKm(mode);
   const endHeuristicKm =
     haversineKm(ctx.startLat, ctx.startLng, ctx.endCellLat, ctx.endCellLng) * hWeightPerKm;
@@ -379,8 +388,8 @@ function runWaterAStar(
       if (modeAware && neighborKey !== endKey) {
         const [neighborLat, neighborLng] = cellToLatLng(nx, ny);
         const surface = classifySurface!(neighborLat, neighborLng);
-        const profile = normalizeSurfaceProfile(surface, depthForCell(nx, ny));
-        stepCost = getEdgeWeight(stepKm, mode, blower!, profile);
+        const profile = normalizeSurfaceProfile(surface, depthForCell(nx, ny), minDepthM);
+        stepCost = getEdgeWeight(stepKm, mode, blower!, profile, speedFactor, loadSpeedFactor);
         if (!Number.isFinite(stepCost)) {
           continue;
         }
@@ -502,6 +511,7 @@ function buildRouteResult(
   } = ctx;
   const classifySurface = options.classifySurface;
   const sampleDepth = options.sampleDepth;
+  const minDepthM = options.minDepthM ?? 0.2;
   const geoSampleStepKm = Math.max(0.002, cellSizeKm / 4);
 
   // One coordinate per A* cell — each segment is a single grid step, never a chord
@@ -542,10 +552,10 @@ function buildRouteResult(
     const segment: SurfaceSegment = { from, to, surface, distanceKm };
     if (sampleDepth) {
       const depthM = sampleDepth(midLat, midLng);
-      const profile = normalizeSurfaceProfile(surface, depthM);
+      const profile = normalizeSurfaceProfile(surface, depthM, minDepthM);
       segment.avgDepthM = depthM;
       segment.dangerous = depthM < 0.5;
-      segment.blocked = depthM < 0.2;
+      segment.blocked = depthM < minDepthM;
       segment.hardSurface = profile.hard;
       segment.planingPossible = profile.planing;
       segment.riskScore = profile.risk;

@@ -8,7 +8,8 @@ import {
   MapViewType, 
   MonitoringStation,
   DepthPaletteId,
-  SavedRoute
+  SavedRoute,
+  BoatProfile
 } from './types';
 import HydroMap from './components/HydroMap';
 import SearchSidebar from './components/SearchSidebar';
@@ -18,6 +19,14 @@ import {
   exportSavedRoutes,
   importSavedRoutesFromFile
 } from './utils/savedRoutes';
+import {
+  loadBoatProfiles,
+  loadSelectedBoatId,
+  persistBoatProfiles,
+  persistSelectedBoatId,
+  DEFAULT_BOAT_ID,
+  COMPETITION_BOAT_PRESET
+} from './utils/boatProfiles';
 import { 
   ShieldAlert
 } from 'lucide-react';
@@ -85,9 +94,16 @@ export default function App() {
   const [depthPalette, setDepthPalette] = useState<DepthPaletteId>('classic');
   const [savedRoutes, setSavedRoutes] = useState<SavedRoute[]>([]);
   const [routeToLoad, setRouteToLoad] = useState<SavedRoute | null>(null);
+  const [boats, setBoats] = useState<BoatProfile[]>([]);
+  const [selectedBoatId, setSelectedBoatId] = useState<string>(DEFAULT_BOAT_ID);
+  const [currentPayloadKg, setCurrentPayloadKg] = useState(1000);
+  const [previewBoat, setPreviewBoat] = useState<BoatProfile | null>(null);
 
   useEffect(() => {
     setSavedRoutes(loadSavedRoutes());
+    const loadedBoats = loadBoatProfiles();
+    setBoats(loadedBoats);
+    setSelectedBoatId(loadSelectedBoatId(loadedBoats));
   }, []);
 
   const handleSaveRoute = (route: SavedRoute) => {
@@ -116,6 +132,36 @@ export default function App() {
       return merged;
     });
   };
+
+  const handleSaveBoats = (nextBoats: BoatProfile[]) => {
+    setBoats(nextBoats);
+    persistBoatProfiles(nextBoats);
+  };
+
+  const handleSelectBoatId = (id: string) => {
+    setSelectedBoatId(id);
+    persistSelectedBoatId(id);
+  };
+
+  const handleLoadSavedRoute = (route: SavedRoute) => {
+    if (route.boatId && boats.some((b) => b.id === route.boatId)) {
+      handleSelectBoatId(route.boatId);
+    }
+    if (route.payloadKg != null) {
+      setCurrentPayloadKg(route.payloadKg);
+    }
+    setRouteToLoad(route);
+  };
+
+  const activeBoat = useMemo(
+    () => boats.find((b) => b.id === selectedBoatId) ?? boats[0],
+    [boats, selectedBoatId]
+  );
+
+  const effectiveBoat = useMemo(
+    () => previewBoat ?? activeBoat ?? COMPETITION_BOAT_PRESET,
+    [previewBoat, activeBoat]
+  );
 
   // 2. Monitoring Stations Data Synchronization with real-world Yenisey physics
   const getRecalculatedStations = (): MonitoringStation[] => {
@@ -241,10 +287,17 @@ export default function App() {
             depthPalette={depthPalette}
             setDepthPalette={setDepthPalette}
             savedRoutes={savedRoutes}
-            onLoadSavedRoute={setRouteToLoad}
+            onLoadSavedRoute={handleLoadSavedRoute}
             onDeleteSavedRoute={handleDeleteRoute}
             onExportSavedRoutes={() => exportSavedRoutes(savedRoutes)}
             onImportSavedRoutes={handleImportRoutes}
+            boats={boats}
+            selectedBoatId={selectedBoatId}
+            onSelectBoatId={handleSelectBoatId}
+            onSaveBoats={handleSaveBoats}
+            currentPayloadKg={currentPayloadKg}
+            setCurrentPayloadKg={setCurrentPayloadKg}
+            onPreviewBoatChange={setPreviewBoat}
           />
 
           {/* Interactive OSM Geo Map */}
@@ -267,6 +320,8 @@ export default function App() {
                 currentLevel: level,
                 levelsByBody: applyGlobalLevel(level, prev.levelsByBody)
               }))}
+              activeBoat={effectiveBoat}
+              currentPayloadKg={currentPayloadKg}
             />
           </div>
         </div>

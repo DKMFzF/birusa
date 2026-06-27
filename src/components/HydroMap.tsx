@@ -41,18 +41,18 @@ import {
 import { pickRoutingZoom, WaterTileStore } from '../utils/waterTiles';
 import { getDepthColor, DEPTH_PALETTES } from '../utils/depthPalettes';
 import {
-  BLOWER_CONFIGS,
-  DEFAULT_BOAT,
   ROUTE_MODE_META,
   computeRouteMetrics,
   buildWarnings,
   summarizeDataSources
 } from '../utils/routeModes';
+import { buildBoatRoutingContext, COMPETITION_BOAT_PRESET } from '../utils/boatProfiles';
 import { fetchOsmNaturalOverlays } from '../utils/osmOverlays';
 import { fetchWindFromOpenMeteo } from '../utils/weather';
 import RouteCards from './RouteCards';
 import {
   BlowerMode,
+  BoatProfile,
   ComputedRoute,
   DepthPaletteId,
   RouteMode,
@@ -73,6 +73,8 @@ interface HydroMapProps {
   onSaveRoute?: (route: SavedRoute) => void;
   loadRouteRequest?: SavedRoute | null;
   onLoadRouteConsumed?: () => void;
+  activeBoat?: BoatProfile;
+  currentPayloadKg: number;
 }
 
 // Coordinates of flooding polygons near Yenisey River in Krasnoyarsk
@@ -1984,7 +1986,9 @@ export default function HydroMap({
   depthPalette,
   onSaveRoute,
   loadRouteRequest,
-  onLoadRouteConsumed
+  onLoadRouteConsumed,
+  activeBoat,
+  currentPayloadKg
 }: HydroMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -2016,7 +2020,6 @@ export default function HydroMap({
   const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>('start');
   const [routesByMode, setRoutesByMode] = useState<Partial<Record<RouteMode, WaterRouteResult>>>({});
   const [selectedRouteMode, setSelectedRouteMode] = useState<RouteMode | null>(null);
-  const [blowerMode, setBlowerMode] = useState<BlowerMode>('off');
   const [windMps, setWindMps] = useState<number | null>(null);
   const [windStatus, setWindStatus] = useState<'idle' | 'loading' | 'ok' | 'unavailable'>('idle');
   const [overlayStatus, setOverlayStatus] = useState<'idle' | 'loading' | 'ok' | 'unavailable'>('idle');
@@ -2024,13 +2027,35 @@ export default function HydroMap({
   const [routeStatus, setRouteStatus] = useState<'idle' | 'building' | 'ready'>('idle');
   const navigationMarkersRef = useRef<NavigationMarker[]>([]);
   const routeSelectionModeRef = useRef<RouteSelectionMode>('start');
-  const blowerModeRef = useRef<BlowerMode>('off');
+  const boatRoutingContextRef = useRef(buildBoatRoutingContext(COMPETITION_BOAT_PRESET, 1000));
   const waterTileStoreRef = useRef<WaterTileStore>(new WaterTileStore());
   const routeRequestIdRef = useRef(0);
   const routeDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const depthPaletteRef = useRef<DepthPaletteId>(depthPalette);
   const overlayFetchRef = useRef(0);
-  const boat = DEFAULT_BOAT;
+  const resolvedBoat = activeBoat ?? COMPETITION_BOAT_PRESET;
+  const boatRoutingContext = useMemo(
+    () => buildBoatRoutingContext(resolvedBoat, currentPayloadKg),
+    [
+      resolvedBoat.id,
+      resolvedBoat.name,
+      resolvedBoat.lengthM,
+      resolvedBoat.widthM,
+      resolvedBoat.maxCrew,
+      resolvedBoat.engineLabel,
+      resolvedBoat.engineHp,
+      resolvedBoat.tankLiters,
+      resolvedBoat.fuelLitersPerKmMin,
+      resolvedBoat.fuelLitersPerKmMax,
+      resolvedBoat.payloadKgMin,
+      resolvedBoat.payloadKgMax,
+      resolvedBoat.reserveRatio,
+      resolvedBoat.hasBlower,
+      currentPayloadKg
+    ]
+  );
+  const pathAllowHard = boatRoutingContext.blower.allowHard;
+  const pathMinDepthM = boatRoutingContext.minDepthM;
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
@@ -2070,8 +2095,8 @@ export default function HydroMap({
   }, [depthPalette]);
 
   useEffect(() => {
-    blowerModeRef.current = blowerMode;
-  }, [blowerMode]);
+    boatRoutingContextRef.current = boatRoutingContext;
+  }, [boatRoutingContext]);
 
   useEffect(() => {
     try {
@@ -2421,7 +2446,7 @@ export default function HydroMap({
           return;
         }
 
-        const blowerConfig = BLOWER_CONFIGS[blowerModeRef.current];
+        const routingCtx = boatRoutingContextRef.current;
         const modes: RouteMode[] = ['shortest', 'fast', 'economy', 'safe'];
         const classifySurface = (lat: number, lng: number) => classifyPoint(lat, lng).surface;
 
@@ -2433,7 +2458,10 @@ export default function HydroMap({
           isWater,
           classifySurface,
           sampleDepth: sampleRouteDepth,
-          blower: blowerConfig
+          blower: routingCtx.blower,
+          minDepthM: routingCtx.minDepthM,
+          speedFactor: routingCtx.speedFactor,
+          loadSpeedFactor: routingCtx.loadSpeedFactor
         };
 
         const nextRoutes = findAutomaticWaterRoutesBatch(routeOptions, modes, (mode, result) => {
@@ -2461,9 +2489,9 @@ export default function HydroMap({
           setRoutesByMode({});
           setSelectedRouteMode(null);
           setRouteError(
-            blowerConfig.allowHard
+            routingCtx.blower.allowHard
               ? 'Маршрут по воде между выбранными точками не найден'
-              : 'Без поддува проходимый маршрут не найден — попробуйте включить поддув'
+              : 'Без поддува проходимый маршрут не найден — включите поддув в профиле лодки'
           );
           setRouteStatus('idle');
           return;
@@ -2482,26 +2510,42 @@ export default function HydroMap({
     classifyPoint,
     sampleDepth,
     layers.water,
-    blowerMode,
+    pathAllowHard,
+    pathMinDepthM,
     waterState.levelsByBody,
     waterState.currentLevel
   ]);
 
-  const blowerConfig = BLOWER_CONFIGS[blowerMode];
-
-  // Metrics + warnings derive from the raw routes, the boat profile, blower and live wind.
+  // Metrics + warnings derive from the raw routes, boat profile and live wind.
+  // Recomputed instantly when boat/payload changes — no need to rebuild the path.
   const computedRoutes = useMemo<ComputedRoute[]>(() => {
     const modes: RouteMode[] = ['fast', 'economy', 'shortest', 'safe'];
     const list: ComputedRoute[] = [];
     for (const mode of modes) {
       const result = routesByMode[mode];
       if (!result) continue;
-      const metrics = computeRouteMetrics(result, mode, blowerConfig, boat);
-      const warnings = buildWarnings(metrics, result, windMps, boat);
+      const metrics = computeRouteMetrics(result, mode, boatRoutingContext);
+      const warnings = buildWarnings(metrics, result, windMps, boatRoutingContext);
       list.push({ mode, result, metrics, warnings });
     }
     return list;
-  }, [routesByMode, blowerConfig, boat, windMps]);
+  }, [
+    routesByMode,
+    windMps,
+    boatRoutingContext.fuelLitersPerKm,
+    boatRoutingContext.speedFactor,
+    boatRoutingContext.loadSpeedFactor,
+    boatRoutingContext.loadLevel,
+    boatRoutingContext.fuelMassKg,
+    boatRoutingContext.totalMassKg,
+    boatRoutingContext.minDepthM,
+    boatRoutingContext.tankLiters,
+    boatRoutingContext.blower.kLoad,
+    boatRoutingContext.blower.allowHard,
+    boatRoutingContext.payloadKg,
+    boatRoutingContext.payloadKgMax,
+    boatRoutingContext.reserveRatio
+  ]);
 
   const dataSources = useMemo(
     () =>
@@ -2558,10 +2602,9 @@ export default function HydroMap({
     }
   }, [selectedComputed]);
 
-  // Apply a saved route loaded from the sidebar: restore markers + blower, fit bounds.
+  // Apply a saved route loaded from the sidebar: restore markers, fit bounds.
   useEffect(() => {
     if (!loadRouteRequest) return;
-    setBlowerMode(loadRouteRequest.blowerMode);
     setNavigationMarkers(loadRouteRequest.markers);
     setSelectedRouteMode(loadRouteRequest.mode);
     const map = mapRef.current;
@@ -2591,7 +2634,9 @@ export default function HydroMap({
       name,
       createdAt: new Date().toISOString(),
       mode: selectedComputed.mode,
-      blowerMode,
+      blowerMode: resolvedBoat.hasBlower ? 'on' : 'off',
+      boatId: resolvedBoat.id,
+      payloadKg: currentPayloadKg,
       distanceKm: selectedComputed.result.distanceKm,
       markers: navigationMarkersRef.current,
       result: selectedComputed.result,
@@ -2600,7 +2645,7 @@ export default function HydroMap({
       dataSources
     };
     onSaveRoute(saved);
-  }, [selectedComputed, onSaveRoute, blowerMode, dataSources]);
+  }, [selectedComputed, onSaveRoute, resolvedBoat, currentPayloadKg, dataSources]);
 
   // Initialize Map
   useEffect(() => {
@@ -3231,23 +3276,16 @@ export default function HydroMap({
             </button>
           </div>
 
-          {/* Blower (поддув) toggle — actually changes route passability */}
-          <div className="mb-2">
-            <div className="text-[9px] font-bold uppercase text-slate-400 mb-1">Режим хода</div>
-            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-lg">
-              {(['off', 'on'] as BlowerMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  onClick={() => setBlowerMode(mode)}
-                  className={`py-1 text-center rounded-md text-[10px] font-bold transition-all ${
-                    blowerMode === mode
-                      ? 'bg-white text-blue-600 shadow-sm'
-                      : 'text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  {BLOWER_CONFIGS[mode].label}
-                </button>
-              ))}
+          {/* Active boat (read-only — configure in sidebar) */}
+          <div className="mb-2 p-2 bg-slate-50 rounded-lg border border-slate-100">
+            <div className="text-[9px] font-bold uppercase text-slate-400 mb-1">Лодка</div>
+            <div className="text-[11px] font-bold text-slate-800 truncate">{resolvedBoat.name}</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              {resolvedBoat.engineLabel} {resolvedBoat.engineHp} л.с. • {resolvedBoat.tankLiters} л
+            </div>
+            <div className="text-[10px] text-slate-500">
+              Загрузка {currentPayloadKg} / {resolvedBoat.payloadKgMax} кг •{' '}
+              {resolvedBoat.hasBlower ? 'поддув вкл' : 'поддув выкл'}
             </div>
           </div>
 
@@ -3273,6 +3311,8 @@ export default function HydroMap({
             windMps={windMps}
             windStatus={windStatus}
             dataSources={dataSources}
+            activeBoat={resolvedBoat}
+            currentPayloadKg={currentPayloadKg}
           />
         )}
 

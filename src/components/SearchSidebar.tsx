@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { 
   WaterLevelState, 
   IceState, 
@@ -7,10 +7,12 @@ import {
   MapViewType, 
   MonitoringStation,
   DepthPaletteId,
-  SavedRoute
+  SavedRoute,
+  BoatProfile
 } from '../types';
 import { DEPTH_PALETTES } from '../utils/depthPalettes';
 import { ROUTE_MODE_META } from '../utils/routeModes';
+import { createEmptyBoatProfile, getBoatFuelRate, computeTotalMassKg } from '../utils/boatProfiles';
 import { 
   Layers, 
   Sliders, 
@@ -26,7 +28,10 @@ import {
   Download,
   Upload,
   Trash2,
-  XCircle
+  XCircle,
+  Ship,
+  Plus,
+  Pencil
 } from 'lucide-react';
 
 interface SearchSidebarProps {
@@ -50,6 +55,13 @@ interface SearchSidebarProps {
   onDeleteSavedRoute: (id: string) => void;
   onExportSavedRoutes: () => void;
   onImportSavedRoutes: (file: File) => void;
+  boats: BoatProfile[];
+  selectedBoatId: string;
+  onSelectBoatId: (id: string) => void;
+  onSaveBoats: (boats: BoatProfile[]) => void;
+  currentPayloadKg: number;
+  setCurrentPayloadKg: (kg: number) => void;
+  onPreviewBoatChange?: (boat: BoatProfile | null) => void;
 }
 
 const SEARCH_SUGGESTIONS = [
@@ -80,9 +92,17 @@ export default function SearchSidebar({
   onLoadSavedRoute,
   onDeleteSavedRoute,
   onExportSavedRoutes,
-  onImportSavedRoutes
+  onImportSavedRoutes,
+  boats,
+  selectedBoatId,
+  onSelectBoatId,
+  onSaveBoats,
+  currentPayloadKg,
+  setCurrentPayloadKg,
+  onPreviewBoatChange
 }: SearchSidebarProps) {
-  const [activeTab, setActiveTab] = useState<'layers' | 'settings' | 'savedRoutes'>('layers');
+  const [activeTab, setActiveTab] = useState<'layers' | 'settings' | 'savedRoutes' | 'boats'>('layers');
+  const [editingBoat, setEditingBoat] = useState<BoatProfile | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const BASE_SCENARIO_LEVEL = -400;
   const relativeWaterLevel = waterState.currentLevel - BASE_SCENARIO_LEVEL;
@@ -95,38 +115,103 @@ export default function SearchSidebar({
     }));
   };
 
+  const selectedBoat = boats.find((b) => b.id === selectedBoatId) ?? boats[0];
+
+  useEffect(() => {
+    if (!onPreviewBoatChange) return;
+    if (editingBoat && editingBoat.id === selectedBoatId) {
+      onPreviewBoatChange(editingBoat);
+    } else {
+      onPreviewBoatChange(null);
+    }
+  }, [editingBoat, selectedBoatId, onPreviewBoatChange]);
+
+  const updateBoats = (next: BoatProfile[]) => {
+    onSaveBoats(next);
+    if (!next.some((b) => b.id === selectedBoatId) && next.length > 0) {
+      onSelectBoatId(next[0].id);
+    }
+  };
+
+  const handleSaveEditingBoat = () => {
+    if (!editingBoat || !editingBoat.name.trim()) return;
+    const exists = boats.some((b) => b.id === editingBoat.id);
+    const next = exists
+      ? boats.map((b) => (b.id === editingBoat.id ? editingBoat : b))
+      : [...boats, editingBoat];
+    updateBoats(next);
+    onSelectBoatId(editingBoat.id);
+    setEditingBoat(null);
+  };
+
+  const handleDeleteBoat = (id: string) => {
+    const boat = boats.find((b) => b.id === id);
+    if (!boat || boat.isPreset) return;
+    updateBoats(boats.filter((b) => b.id !== id));
+    if (editingBoat?.id === id) setEditingBoat(null);
+  };
+
+  const renderBoatField = (
+    label: string,
+    value: number | string,
+    onChange: (v: number | string) => void,
+    type: 'number' | 'text' = 'number',
+    step?: number
+  ) => (
+    <label className="block space-y-1">
+      <span className="text-[10px] font-bold text-slate-500 uppercase">{label}</span>
+      <input
+        type={type}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(type === 'number' ? Number(e.target.value) : e.target.value)}
+        className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+      />
+    </label>
+  );
+
   return (
     <div className="w-full md:w-[360px] h-full min-h-0 bg-white border border-slate-200/80 rounded-2xl shadow-md flex flex-col overflow-hidden transition-all">
       <div className="flex border-b border-slate-100 bg-white">
         <button
           onClick={() => setActiveTab('layers')}
-          className={`flex-1 py-3 text-xs font-bold border-b-2 transition-all flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
             activeTab === 'layers' 
               ? 'border-blue-500 text-blue-600 bg-blue-50/20' 
               : 'border-transparent text-slate-400 hover:text-slate-600'
           }`}
         >
-          <Layers size={14} /> Подложки и Слои
+          <Layers size={13} /> Слои
         </button>
         <button
           onClick={() => setActiveTab('settings')}
-          className={`flex-1 py-3 text-xs font-bold border-b-2 transition-all flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
             activeTab === 'settings' 
               ? 'border-blue-500 text-blue-600 bg-blue-50/20' 
               : 'border-transparent text-slate-400 hover:text-slate-600'
           }`}
         >
-          <Sliders size={14} /> Симуляция
+          <Sliders size={13} /> Симуляция
+        </button>
+        <button
+          onClick={() => setActiveTab('boats')}
+          className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
+            activeTab === 'boats'
+              ? 'border-blue-500 text-blue-600 bg-blue-50/20'
+              : 'border-transparent text-slate-400 hover:text-slate-600'
+          }`}
+        >
+          <Ship size={13} /> Лодка
         </button>
         <button
           onClick={() => setActiveTab('savedRoutes')}
-          className={`flex-1 py-3 text-xs font-bold border-b-2 transition-all flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
             activeTab === 'savedRoutes'
               ? 'border-blue-500 text-blue-600 bg-blue-50/20'
               : 'border-transparent text-slate-400 hover:text-slate-600'
           }`}
         >
-          <RouteIcon size={14} /> Маршруты
+          <RouteIcon size={13} /> Маршруты
         </button>
       </div>
 
@@ -286,6 +371,177 @@ export default function SearchSidebar({
               </div>
             </div>
 
+          </div>
+        )}
+
+        {/* TAB: BOAT PROFILES */}
+        {activeTab === 'boats' && selectedBoat && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-slate-400 uppercase tracking-wide">
+                Профили лодок
+              </div>
+              <button
+                onClick={() => setEditingBoat(createEmptyBoatProfile())}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors"
+              >
+                <Plus size={12} /> Добавить
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {boats.map((boat) => (
+                <label
+                  key={boat.id}
+                  className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                    boat.id === selectedBoatId
+                      ? 'border-blue-400 bg-blue-50/50 shadow-sm'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="activeBoat"
+                    checked={boat.id === selectedBoatId}
+                    onChange={() => onSelectBoatId(boat.id)}
+                    className="mt-0.5 text-blue-600"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-xs font-bold text-slate-800 truncate">{boat.name}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {boat.lengthM}×{boat.widthM} м • {boat.engineLabel} {boat.engineHp} л.с.
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {boat.tankLiters} л • {boat.fuelLitersPerKmMin}–{boat.fuelLitersPerKmMax} л/км
+                      {boat.hasBlower ? ' • с поддувом' : ''}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setEditingBoat({ ...boat });
+                      }}
+                      className="text-slate-400 hover:text-blue-600"
+                      title="Редактировать"
+                    >
+                      <Pencil size={13} />
+                    </button>
+                    {!boat.isPreset && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          handleDeleteBoat(boat.id);
+                        }}
+                        className="text-slate-400 hover:text-rose-500"
+                        title="Удалить"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                </label>
+              ))}
+            </div>
+
+            <div className="bg-slate-50 border border-slate-100 rounded-xl p-3 space-y-2">
+              <div className="text-[10px] font-bold uppercase text-slate-500">Активная конфигурация</div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-600">
+                <span>Длина</span><span className="font-mono font-bold text-right">{selectedBoat.lengthM} м</span>
+                <span>Ширина</span><span className="font-mono font-bold text-right">{selectedBoat.widthM} м</span>
+                <span>Экипаж</span><span className="font-mono font-bold text-right">до {selectedBoat.maxCrew} чел.</span>
+                <span>Двигатель</span><span className="font-mono font-bold text-right">{selectedBoat.engineLabel}</span>
+                <span>Бак</span><span className="font-mono font-bold text-right">{selectedBoat.tankLiters} л</span>
+                <span>Расход</span><span className="font-mono font-bold text-right">{getBoatFuelRate(selectedBoat, currentPayloadKg).toFixed(2)} л/км</span>
+                <span>Масса старта</span><span className="font-mono font-bold text-right">{Math.round(computeTotalMassKg(currentPayloadKg, selectedBoat.tankLiters))} кг</span>
+                <span>Груз</span><span className="font-mono font-bold text-right">{selectedBoat.payloadKgMin}–{selectedBoat.payloadKgMax} кг</span>
+                <span>Поддув</span><span className="font-bold text-right">{selectedBoat.hasBlower ? 'вкл' : 'выкл'}</span>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 p-3 bg-slate-50 border border-slate-100 rounded-xl">
+              <div className="flex justify-between items-center text-xs">
+                <span className="font-bold text-slate-700">Текущая загрузка</span>
+                <span className="font-mono font-bold text-blue-600">{currentPayloadKg} кг</span>
+              </div>
+              <input
+                type="range"
+                min={500}
+                max={2000}
+                step={50}
+                value={currentPayloadKg}
+                onChange={(e) => setCurrentPayloadKg(Number(e.target.value))}
+                className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+              />
+              <div className="flex justify-between text-[9px] text-slate-400 font-mono">
+                <span>500 кг</span>
+                <span>допустимо до {selectedBoat.payloadKgMax} кг</span>
+                <span>2000 кг</span>
+              </div>
+              <p className="text-[9px] text-slate-400 leading-relaxed pt-1 border-t border-slate-200">
+                Время: v = v<sub>пов</sub> × (мощность/280) × k<sub>масса</sub>, где k<sub>масса</sub> = 1/(1 + 0,4×(m/m₀ − 1)),
+                m = загрузка + бак×0,75 кг, m₀ = {selectedBoat.payloadKgMin} + бак×0,75 кг.
+              </p>
+            </div>
+
+            {editingBoat && (
+              <div className="border border-blue-200 bg-blue-50/30 rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-bold text-slate-800">
+                    {boats.some((b) => b.id === editingBoat.id) ? 'Редактирование' : 'Новая лодка'}
+                  </div>
+                  <button
+                    onClick={() => setEditingBoat(null)}
+                    className="text-slate-400 hover:text-slate-600"
+                  >
+                    <XCircle size={14} />
+                  </button>
+                </div>
+                {renderBoatField('Название', editingBoat.name, (v) =>
+                  setEditingBoat({ ...editingBoat, name: String(v) }), 'text')}
+                <div className="grid grid-cols-2 gap-2">
+                  {renderBoatField('Длина, м', editingBoat.lengthM, (v) =>
+                    setEditingBoat({ ...editingBoat, lengthM: Number(v) }), 'number', 0.1)}
+                  {renderBoatField('Ширина, м', editingBoat.widthM, (v) =>
+                    setEditingBoat({ ...editingBoat, widthM: Number(v) }), 'number', 0.1)}
+                  {renderBoatField('Экипаж, чел.', editingBoat.maxCrew, (v) =>
+                    setEditingBoat({ ...editingBoat, maxCrew: Number(v) }), 'number', 1)}
+                  {renderBoatField('Мощность, л.с.', editingBoat.engineHp, (v) =>
+                    setEditingBoat({ ...editingBoat, engineHp: Number(v) }), 'number', 1)}
+                  {renderBoatField('Бак, л', editingBoat.tankLiters, (v) =>
+                    setEditingBoat({ ...editingBoat, tankLiters: Number(v) }), 'number', 1)}
+                  {renderBoatField('Резерв, %', editingBoat.reserveRatio * 100, (v) =>
+                    setEditingBoat({ ...editingBoat, reserveRatio: Number(v) / 100 }), 'number', 1)}
+                  {renderBoatField('Расход мин, л/км', editingBoat.fuelLitersPerKmMin, (v) =>
+                    setEditingBoat({ ...editingBoat, fuelLitersPerKmMin: Number(v) }), 'number', 0.1)}
+                  {renderBoatField('Расход макс, л/км', editingBoat.fuelLitersPerKmMax, (v) =>
+                    setEditingBoat({ ...editingBoat, fuelLitersPerKmMax: Number(v) }), 'number', 0.1)}
+                  {renderBoatField('Груз мин, кг', editingBoat.payloadKgMin, (v) =>
+                    setEditingBoat({ ...editingBoat, payloadKgMin: Number(v) }), 'number', 50)}
+                  {renderBoatField('Груз макс, кг', editingBoat.payloadKgMax, (v) =>
+                    setEditingBoat({ ...editingBoat, payloadKgMax: Number(v) }), 'number', 50)}
+                </div>
+                {renderBoatField('Двигатель', editingBoat.engineLabel, (v) =>
+                  setEditingBoat({ ...editingBoat, engineLabel: String(v) }), 'text')}
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editingBoat.hasBlower}
+                    onChange={(e) => setEditingBoat({ ...editingBoat, hasBlower: e.target.checked })}
+                    className="w-4 h-4 text-blue-600 rounded"
+                  />
+                  <span className="text-xs font-bold text-slate-700">Конфигурация с поддувом</span>
+                </label>
+                <button
+                  onClick={handleSaveEditingBoat}
+                  className="w-full py-1.5 rounded-lg text-[11px] font-bold bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                >
+                  Сохранить лодку
+                </button>
+              </div>
+            )}
           </div>
         )}
 

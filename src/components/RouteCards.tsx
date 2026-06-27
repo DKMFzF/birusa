@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
-import { ComputedRoute, RouteMode } from '../types';
+import { BoatProfile, ComputedRoute, RouteMode } from '../types';
 import { ROUTE_MODE_META } from '../utils/routeModes';
+import { getBoatFuelRate } from '../utils/boatProfiles';
 import {
   AlertTriangle,
   Clock,
@@ -9,7 +10,8 @@ import {
   Route as RouteIcon,
   ShieldAlert,
   Save,
-  Loader2
+  Loader2,
+  Ship
 } from 'lucide-react';
 
 interface RouteCardsProps {
@@ -21,6 +23,8 @@ interface RouteCardsProps {
   windMps: number | null;
   windStatus: 'idle' | 'loading' | 'ok' | 'unavailable';
   dataSources: string[];
+  activeBoat: BoatProfile;
+  currentPayloadKg: number;
 }
 
 function formatHours(hours: number): string {
@@ -60,8 +64,12 @@ export default function RouteCards({
   isBuilding,
   windMps,
   windStatus,
-  dataSources
+  dataSources,
+  activeBoat,
+  currentPayloadKg
 }: RouteCardsProps) {
+  const fuelRate = getBoatFuelRate(activeBoat, currentPayloadKg);
+
   return (
     <div className="bg-white border border-slate-200 rounded-xl shadow-md p-2.5">
       <div className="flex items-center justify-between mb-2">
@@ -72,6 +80,21 @@ export default function RouteCards({
         {isBuilding && (
           <Loader2 size={13} className="text-blue-500 animate-spin" />
         )}
+      </div>
+
+      <div className="mb-2 p-2 bg-slate-50 rounded-lg border border-slate-100">
+        <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-700 mb-1">
+          <Ship size={11} className="text-blue-500" />
+          {activeBoat.name}
+        </div>
+        <div className="text-[9px] text-slate-500 leading-relaxed">
+          Расход {activeBoat.fuelLitersPerKmMin}–{activeBoat.fuelLitersPerKmMax} л/км
+          (≈{fuelRate.toFixed(2)} в расчёте) • бак {activeBoat.tankLiters} л
+        </div>
+        <div className="text-[9px] text-slate-500 leading-relaxed">
+          Загрузка {currentPayloadKg} / {activeBoat.payloadKgMax} кг •{' '}
+          {activeBoat.hasBlower ? 'с поддувом' : 'без поддува'}
+        </div>
       </div>
 
       <div className="space-y-2">

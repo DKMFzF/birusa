@@ -120,11 +120,43 @@ export interface BlowerConfig {
   allowHard: boolean; // whether hard surfaces (shoals/flooded banks) may be traversed
 }
 
-export interface BoatProfile {
-  name: string;
+export interface BoatRoutingContext {
+  fuelLitersPerKm: number;
+  blower: BlowerConfig;
+  minDepthM: number;
+  /** engineHp / 280 */
+  speedFactor: number;
+  /** 1 / (1 + 0.4 × max(0, totalMass/referenceMass − 1)), см. boatProfiles.ts */
+  loadSpeedFactor: number;
+  /** payloadKg / payloadKgMax */
+  loadLevel: number;
+  /** tankLiters × 0.75 */
+  fuelMassKg: number;
+  /** payloadKg + fuelMassKg */
+  totalMassKg: number;
+  payloadKg: number;
+  payloadKgMin: number;
+  payloadKgMax: number;
   tankLiters: number;
-  baseFuelLitersPerKm: number;
+  reserveRatio: number;
+}
+
+export interface BoatProfile {
+  id: string;
+  name: string;
+  lengthM: number;
+  widthM: number;
+  maxCrew: number;
+  engineLabel: string;
+  engineHp: number;
+  tankLiters: number;
+  fuelLitersPerKmMin: number;
+  fuelLitersPerKmMax: number;
+  payloadKgMin: number;
+  payloadKgMax: number;
   reserveRatio: number; // mandatory fuel reserve as a fraction of tank
+  hasBlower: boolean;
+  isPreset?: boolean;
 }
 
 export interface RouteMetrics {
@@ -136,6 +168,8 @@ export interface RouteMetrics {
   riskScore: number;
   dangerousSegmentsCount: number;
   blockedSegmentsCount: number;
+  payloadKg: number;
+  payloadKgMax: number;
 }
 
 export type RouteWarningType =
@@ -144,7 +178,9 @@ export type RouteWarningType =
   | 'shoal'
   | 'rocks'
   | 'planing_loss'
-  | 'strong_wind';
+  | 'strong_wind'
+  | 'overload'
+  | 'near_capacity';
 
 export interface RouteWarning {
   type: RouteWarningType;
@@ -178,4 +214,6 @@ export interface SavedRoute {
   metrics: RouteMetrics | null;
   warnings: RouteWarning[];
   dataSources?: string[];
+  boatId?: string;
+  payloadKg?: number;
 }
