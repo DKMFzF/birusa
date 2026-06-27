@@ -35,7 +35,7 @@ import {
   getTilesForBounds
 } from '../utils/elevationTiles';
 import {
-  findAutomaticWaterRoute,
+  findAutomaticWaterRoutesBatch,
   WaterPointClassification
 } from '../utils/waterRouting';
 import { pickRoutingZoom, WaterTileStore } from '../utils/waterTiles';
@@ -2366,10 +2366,29 @@ export default function HydroMap({
           return;
         }
 
-        // Navigable water = the filled water shown on the map: simulated flood OR the
-        // rendered OSM water mask that seeds it.
-        const isWater = (lat: number, lng: number) =>
-          isSimulatedWater(lat, lng) || store.sampleLoaded(lat, lng, routingZoom) === true;
+        // Navigable water = OSM blue mask when loaded; simulated flood only if tile missing.
+        const isWater = (lat: number, lng: number) => {
+          const osm = store.sampleLoaded(lat, lng, routingZoom);
+          if (osm === true) return true;
+          if (osm === false) return false;
+          return isSimulatedWater(lat, lng);
+        };
+
+        if (typeof localStorage !== 'undefined' && localStorage.getItem('hydromap.routeDebug') === '1') {
+          const midLat = (start[0] + end[0]) / 2;
+          const midLng = (start[1] + end[1]) / 2;
+          const probe = (lat: number, lng: number) => ({
+            simulated: isSimulatedWater(lat, lng),
+            osm: store.sampleLoaded(lat, lng, routingZoom),
+            combined: isWater(lat, lng)
+          });
+          console.log('[hydromap:route:water]', {
+            routingZoom,
+            start: probe(start[0], start[1]),
+            end: probe(end[0], end[1]),
+            directMidpoint: probe(midLat, midLng)
+          });
+        }
 
         // Routing depth: prefer the simulated depth; where only the OSM mask covers a
         // cell (analytic model returns 0) assume a navigable default so the cell is not
@@ -2403,26 +2422,35 @@ export default function HydroMap({
         }
 
         const blowerConfig = BLOWER_CONFIGS[blowerModeRef.current];
-        const modes: RouteMode[] = ['fast', 'economy', 'shortest', 'safe'];
+        const modes: RouteMode[] = ['shortest', 'fast', 'economy', 'safe'];
         const classifySurface = (lat: number, lng: number) => classifyPoint(lat, lng).surface;
 
-        const nextRoutes: Partial<Record<RouteMode, WaterRouteResult>> = {};
-        for (const mode of modes) {
-          const result = findAutomaticWaterRoute({
-            start,
-            end,
-            routingZoom,
-            corridorCenterline,
-            isWater,
-            classifySurface,
-            sampleDepth: sampleRouteDepth,
-            mode,
-            blower: blowerConfig
-          });
-          if (result) {
-            nextRoutes[mode] = result;
+        const routeOptions = {
+          start,
+          end,
+          routingZoom,
+          corridorCenterline,
+          isWater,
+          classifySurface,
+          sampleDepth: sampleRouteDepth,
+          blower: blowerConfig
+        };
+
+        const nextRoutes = findAutomaticWaterRoutesBatch(routeOptions, modes, (mode, result) => {
+          if (routeRequestIdRef.current !== requestId) {
+            return;
           }
-        }
+          if (!result) {
+            return;
+          }
+          setRoutesByMode((prev) => {
+            const updated = { ...prev, [mode]: result };
+            setSelectedRouteMode((sel) => (sel && updated[sel] ? sel : mode));
+            return updated;
+          });
+          setRouteError(null);
+          setRouteStatus('ready');
+        });
 
         if (routeRequestIdRef.current !== requestId) {
           return;
