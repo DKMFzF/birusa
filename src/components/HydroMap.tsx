@@ -1,3 +1,4 @@
+
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { 
   WaterLevelState, 
@@ -37,7 +38,10 @@ import {
 import {
   attachPassableNodeToGraph,
   buildRouteAcrossWaypoints,
+  findAutomaticWaterRoute,
   buildWaterGraph,
+  buildWaterGraphFromTiles,
+  RenderedWaterTile,
   WaterGraph,
   WaterPointClassification
 } from '../utils/waterRouting';
@@ -298,6 +302,9 @@ const FLOOD_SURFACE_ATTENUATION_PER_DEGREE = 190;
 const MIN_DEPTH_RENDER_ZOOM = 8;
 const MARKERS_STORAGE_KEY = 'hydromap.navigationMarkers.v1';
 const LAST_ROUTE_STORAGE_KEY = 'hydromap.lastRoute.v1';
+const ROUTE_GRAPH_BUFFER_RATIO = 0.25;
+const ROUTE_GRAPH_MAX_TILES = 120;
+const ROUTE_GRAPH_REBUILD_DEBOUNCE_MS = 180;
 
 const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
   { progress: 0.0, elevation: 243.0 },
@@ -424,18 +431,6 @@ function getDistanceToNamedLake(lat: number, lng: number): { id: 'lakeBele' | 'l
   return null;
 }
 
-// Programmatic oval generator for precise high-fidelity lake polygons
-function generateOvalPolygon(center: [number, number], latRadius: number, lngRadius: number, pointsCount = 32): [number, number][] {
-  const points: [number, number][] = [];
-  for (let i = 0; i < pointsCount; i++) {
-    const angle = (i / pointsCount) * Math.PI * 2;
-    const lat = center[0] + Math.sin(angle) * latRadius;
-    const lng = center[1] + Math.cos(angle) * lngRadius;
-    points.push([lat, lng]);
-  }
-  return points;
-}
-
 // Detects standard OpenStreetMap Mapnik water colors and OpenTopoMap water colors
 function isOsmWater(r: number, g: number, b: number): boolean {
   // OSM water: rgb(170, 211, 223), OpenTopoMap water: rgb(179, 212, 240) / rgb(158, 202, 225)
@@ -455,6 +450,30 @@ function tileToLatLng(x: number, y: number, z: number): { lat: number; lng: numb
   const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y / n))));
   const lat = (latRad * 180) / Math.PI;
   return { lat, lng };
+}
+
+function parseTileKey(tileKey: string): { x: number; y: number; z: number } | null {
+  const [xRaw, yRaw, zRaw] = tileKey.split(':');
+  const x = Number(xRaw);
+  const y = Number(yRaw);
+  const z = Number(zRaw);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+    return null;
+  }
+  return { x, y, z };
+}
+
+function tileIntersectsBounds(
+  tile: { x: number; y: number; z: number },
+  bounds: L.LatLngBounds
+): boolean {
+  const northWest = tileToLatLng(tile.x, tile.y, tile.z);
+  const southEast = tileToLatLng(tile.x + 1, tile.y + 1, tile.z);
+  const tileBounds = L.latLngBounds(
+    [southEast.lat, northWest.lng],
+    [northWest.lat, southEast.lng]
+  );
+  return bounds.intersects(tileBounds);
 }
 
 function getClosestSegmentDistanceFast(
@@ -1132,6 +1151,9 @@ const WaterOverlayClass = L.TileLayer.extend({
       if (tileCanvasCacheRef && tileCanvasCacheRef.current) {
         tileCanvasCacheRef.current.set(tileKey, canvas);
       }
+      if (typeof this.options.onTileRendered === 'function') {
+        this.options.onTileRendered(tileData.coords, tileKey, tileData.renderQuality);
+      }
     } catch (_err) {
       ctx.clearRect(0, 0, 256, 256);
     }
@@ -1162,6 +1184,9 @@ const WaterOverlayClass = L.TileLayer.extend({
     const tileCanvasCacheRef = this.options.tileCanvasCacheRef;
     if (tileCanvasCacheRef && tileCanvasCacheRef.current) {
       tileCanvasCacheRef.current.delete(tileKey);
+    }
+    if (typeof this.options.onTileRemoved === 'function') {
+      this.options.onTileRemoved(coords, tileKey);
     }
   }
 });
@@ -1926,6 +1951,8 @@ function getMarkerColor(type: NavigationMarkerType): string {
   return '#3b82f6';
 }
 
+type RouteSelectionMode = 'start' | 'finish' | null;
+
 function getSurfaceColor(surface: SurfaceType): string {
   switch (surface) {
     case 'shoal':
@@ -1952,6 +1979,70 @@ function cloneGraph(graph: WaterGraph): WaterGraph {
     edgesByNode.set(key, edges.map((edge) => ({ ...edge })));
   });
   return { nodes, edgesByNode } as WaterGraph;
+}
+
+function mergeWaterGraphs(baseGraph: WaterGraph, overlayGraph: WaterGraph): WaterGraph {
+  const merged = cloneGraph(baseGraph);
+  const nodeIdMap = new Map<string, string>();
+  let suffix = 1;
+
+  overlayGraph.nodes.forEach((node, nodeId) => {
+    const existing = merged.nodes.get(nodeId);
+    if (!existing) {
+      merged.nodes.set(nodeId, { ...node });
+      merged.edgesByNode.set(nodeId, merged.edgesByNode.get(nodeId) ?? []);
+      nodeIdMap.set(nodeId, nodeId);
+      return;
+    }
+
+    if (existing.lat === node.lat && existing.lng === node.lng) {
+      nodeIdMap.set(nodeId, nodeId);
+      return;
+    }
+
+    let mappedId = `tile-${nodeId}-${suffix++}`;
+    while (merged.nodes.has(mappedId)) {
+      mappedId = `tile-${nodeId}-${suffix++}`;
+    }
+    merged.nodes.set(mappedId, { ...node, id: mappedId });
+    merged.edgesByNode.set(mappedId, []);
+    nodeIdMap.set(nodeId, mappedId);
+  });
+
+  const seenUndirected = new Set<string>();
+  overlayGraph.edgesByNode.forEach((edges, fromId) => {
+    for (const edge of edges) {
+      const mappedFrom = nodeIdMap.get(fromId);
+      const mappedTo = nodeIdMap.get(edge.to);
+      if (!mappedFrom || !mappedTo || mappedFrom === mappedTo) {
+        continue;
+      }
+      const key = mappedFrom < mappedTo ? `${mappedFrom}|${mappedTo}` : `${mappedTo}|${mappedFrom}`;
+      if (seenUndirected.has(key)) {
+        continue;
+      }
+      seenUndirected.add(key);
+
+      const forward = merged.edgesByNode.get(mappedFrom) ?? [];
+      const backward = merged.edgesByNode.get(mappedTo) ?? [];
+      forward.push({
+        from: mappedFrom,
+        to: mappedTo,
+        distanceKm: edge.distanceKm,
+        surface: edge.surface
+      });
+      backward.push({
+        from: mappedTo,
+        to: mappedFrom,
+        distanceKm: edge.distanceKm,
+        surface: edge.surface
+      });
+      merged.edgesByNode.set(mappedFrom, forward);
+      merged.edgesByNode.set(mappedTo, backward);
+    }
+  });
+
+  return merged;
 }
 
 export default function HydroMap({
@@ -1990,9 +2081,15 @@ export default function HydroMap({
   const [zoom, setZoom] = useState<number>(5);
   const relativeWaterLevel = waterState.currentLevel - NORMAL_GAUGE_LEVEL;
   const [navigationMarkers, setNavigationMarkers] = useState<NavigationMarker[]>([]);
+  const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>('start');
   const [routeResult, setRouteResult] = useState<WaterRouteResult | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const [routeGraphStatus, setRouteGraphStatus] = useState<'idle' | 'building' | 'ready'>('idle');
+  const [routeGraphRevision, setRouteGraphRevision] = useState(0);
   const navigationMarkersRef = useRef<NavigationMarker[]>([]);
+  const routeSelectionModeRef = useRef<RouteSelectionMode>('start');
+  const routeGraphDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const routeGraphCacheRef = useRef<{ key: string; graph: WaterGraph } | null>(null);
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
@@ -2002,6 +2099,8 @@ export default function HydroMap({
   const demTileStoreRef = useRef<DemTileStore>(new DemTileStore());
   const isMapInteractingRef = useRef(false);
   const currentZoomRef = useRef(zoom);
+  const tileCanvasCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const waterOverlayRef = useRef<L.TileLayer | null>(null);
 
   useEffect(() => {
     currentZoomRef.current = zoom;
@@ -2039,6 +2138,10 @@ export default function HydroMap({
     }
     navigationMarkersRef.current = navigationMarkers;
   }, [navigationMarkers]);
+
+  useEffect(() => {
+    routeSelectionModeRef.current = routeSelectionMode;
+  }, [routeSelectionMode]);
 
   const getRealElevationValue = useCallback((lat: number, lng: number): number | null => {
     const key = formatElevationKey(lat, lng);
@@ -2089,6 +2192,9 @@ export default function HydroMap({
       if (elevationTimeoutRef.current) {
         clearTimeout(elevationTimeoutRef.current);
       }
+      if (routeGraphDebounceRef.current) {
+        clearTimeout(routeGraphDebounceRef.current);
+      }
     };
   }, []);
 
@@ -2125,35 +2231,128 @@ export default function HydroMap({
     return { passable: true, surface: 'river' };
   }, []);
 
-  const routeCourses = useMemo<[number, number][][]>(() => {
-    const lakeTagar = generateOvalPolygon([53.59, 92.25], 0.008, 0.015, 22);
-    const lakeShira = generateOvalPolygon([54.49, 90.21], 0.026, 0.048, 28);
-    const lakeBeleWest = generateOvalPolygon([54.66, 90.10], 0.024, 0.045, 24);
-    const lakeBeleEast = generateOvalPolygon([54.63, 90.22], 0.022, 0.055, 24);
-    return [
-      SMOOTH_YENISEY_COURSE,
-      SMOOTH_RESERVOIR_COURSE,
-      lakeTagar,
-      lakeShira,
-      lakeBeleWest,
-      lakeBeleEast
-    ];
+  const hasRouteIntent = useMemo(
+    () => navigationMarkers.some((item) => item.type === 'start' || item.type === 'finish'),
+    [navigationMarkers]
+  );
+
+  const scheduleRouteGraphRebuild = useCallback(() => {
+    if (routeGraphDebounceRef.current) {
+      clearTimeout(routeGraphDebounceRef.current);
+    }
+    if (!layersRef.current.water) {
+      return;
+    }
+    const hasRoutePoints = navigationMarkersRef.current.some(
+      (item) => item.type === 'start' || item.type === 'finish'
+    );
+    if (!hasRoutePoints) {
+      return;
+    }
+    setRouteGraphStatus('building');
+    routeGraphDebounceRef.current = setTimeout(() => {
+      setRouteGraphRevision((prev) => prev + 1);
+    }, ROUTE_GRAPH_REBUILD_DEBOUNCE_MS);
   }, []);
 
-  const baseWaterGraph = useMemo(() => {
+  const collectRenderedTilesForRouting = useCallback((): {
+    tiles: RenderedWaterTile[];
+    tileKeys: string[];
+  } => {
+    const map = mapRef.current;
+    if (!map) {
+      return { tiles: [], tileKeys: [] };
+    }
+
+    const currentZoom = Math.round(currentZoomRef.current);
+    const bufferedBounds = map.getBounds().pad(ROUTE_GRAPH_BUFFER_RATIO);
+    const collected: Array<{ key: string; tile: RenderedWaterTile }> = [];
+
+    tileCanvasCacheRef.current.forEach((canvas, key) => {
+      const parsed = parseTileKey(key);
+      if (!parsed || parsed.z !== currentZoom) {
+        return;
+      }
+      if (!tileIntersectsBounds(parsed, bufferedBounds)) {
+        return;
+      }
+      collected.push({
+        key,
+        tile: {
+          z: parsed.z,
+          x: parsed.x,
+          y: parsed.y,
+          canvas
+        }
+      });
+    });
+
+    collected.sort((a, b) => a.key.localeCompare(b.key));
+    const limited = collected.slice(0, ROUTE_GRAPH_MAX_TILES);
+    return {
+      tileKeys: limited.map((item) => item.key),
+      tiles: limited.map((item) => item.tile)
+    };
+  }, []);
+
+  const routingTilesSnapshot = useMemo(() => {
+    if (!layers.water || !hasRouteIntent) {
+      return { tiles: [] as RenderedWaterTile[], tileKeys: [] as string[] };
+    }
+    return collectRenderedTilesForRouting();
+  }, [layers.water, hasRouteIntent, collectRenderedTilesForRouting, routeGraphRevision, zoom]);
+
+  const globalRiverGraph = useMemo(() => {
     return buildWaterGraph({
-      courses: routeCourses,
+      courses: [SMOOTH_YENISEY_COURSE, SMOOTH_RESERVOIR_COURSE],
       classifyPoint
     });
-  }, [routeCourses, classifyPoint, waterState.levelsByBody]);
+  }, [classifyPoint, waterState.levelsByBody, waterState.currentLevel]);
 
-  const addNavigationMarker = useCallback((lat: number, lng: number, type: NavigationMarkerType) => {
+  const baseWaterGraph = useMemo(() => {
+    if (!layers.water || !hasRouteIntent) {
+      return globalRiverGraph;
+    }
+
+    const stepPx = zoom >= 10 ? 6 : 10;
+    const cacheKey = `${routeGraphRevision}|${zoom}|${waterState.currentLevel}|${stepPx}|${routingTilesSnapshot.tileKeys.join('|')}`;
+    if (routeGraphCacheRef.current?.key === cacheKey) {
+      return mergeWaterGraphs(globalRiverGraph, routeGraphCacheRef.current.graph);
+    }
+    if (!routingTilesSnapshot.tiles.length) {
+      return globalRiverGraph;
+    }
+
+    const graph = buildWaterGraphFromTiles({
+      tiles: routingTilesSnapshot.tiles,
+      classifyPoint,
+      stepPx,
+      minAlpha: 1,
+      maxTiles: ROUTE_GRAPH_MAX_TILES
+    });
+    routeGraphCacheRef.current = { key: cacheKey, graph };
+    return mergeWaterGraphs(globalRiverGraph, graph);
+  }, [
+    layers.water,
+    hasRouteIntent,
+    routingTilesSnapshot,
+    routeGraphRevision,
+    zoom,
+    waterState.currentLevel,
+    classifyPoint,
+    globalRiverGraph
+  ]);
+
+  const addNavigationMarker = useCallback((
+    lat: number,
+    lng: number,
+    type: NavigationMarkerType,
+    skipPrompt = false
+  ) => {
     setNavigationMarkers((prev) => {
       const defaultName = getDefaultMarkerName(type, prev.length);
-      const name = window.prompt('Название точки', defaultName);
-      if (!name) {
-        return prev;
-      }
+      const name = skipPrompt ? defaultName : window.prompt('Название точки', defaultName);
+      if (!name) return prev;
       const marker: NavigationMarker = {
         id: `m-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
         name,
@@ -2169,8 +2368,31 @@ export default function HydroMap({
     });
   }, []);
 
-  const tileCanvasCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
-  const waterOverlayRef = useRef<L.TileLayer | null>(null);
+  const selectRoutePoint = useCallback((lat: number, lng: number, preferredMode?: RouteSelectionMode) => {
+    const currentMarkers = navigationMarkersRef.current;
+    let markerType: NavigationMarkerType = 'start';
+
+    if (preferredMode) {
+      markerType = preferredMode;
+    } else if (!currentMarkers.some((item) => item.type === 'start')) {
+      markerType = 'start';
+    } else {
+      markerType = 'finish';
+    }
+
+    addNavigationMarker(lat, lng, markerType, true);
+    setRouteSelectionMode(null);
+  }, [addNavigationMarker]);
+
+  const clearRouteSelection = useCallback(() => {
+    setNavigationMarkers([]);
+    setRouteResult(null);
+    setRouteError(null);
+    setRouteGraphStatus('idle');
+    routeGraphCacheRef.current = null;
+    setRouteSelectionMode('start');
+  }, []);
+
   const prefetchVisibleDemTiles = useCallback((enqueueOnTileLoad = false) => {
     const map = mapRef.current;
     if (!map) return;
@@ -2193,6 +2415,33 @@ export default function HydroMap({
       waterOverlay.enqueueTileByCoords(loadedTile);
     });
   }, []);
+
+  useEffect(() => {
+    if (!layers.water || !hasRouteIntent) {
+      setRouteGraphStatus('idle');
+      routeGraphCacheRef.current = null;
+      return;
+    }
+    scheduleRouteGraphRebuild();
+  }, [layers.water, hasRouteIntent, scheduleRouteGraphRebuild]);
+
+  useEffect(() => {
+    routeGraphCacheRef.current = null;
+    if (layers.water && hasRouteIntent) {
+      scheduleRouteGraphRebuild();
+    }
+  }, [waterState.levelsByBody, waterState.currentLevel, layers.water, hasRouteIntent, scheduleRouteGraphRebuild]);
+
+  useEffect(() => {
+    if (!layers.water || !hasRouteIntent) {
+      return;
+    }
+    if (baseWaterGraph.nodes.size === 0) {
+      setRouteGraphStatus('building');
+      return;
+    }
+    setRouteGraphStatus('ready');
+  }, [layers.water, hasRouteIntent, baseWaterGraph]);
 
   const fetchElevationOnHoverRef = useRef(fetchElevationOnHover);
   useEffect(() => {
@@ -2242,8 +2491,6 @@ export default function HydroMap({
   useEffect(() => {
     const startMarker = navigationMarkers.find((item) => item.type === 'start');
     const finishMarker = navigationMarkers.find((item) => item.type === 'finish');
-    const viaMarkers = navigationMarkers.filter((item) => item.type === 'via');
-    const graphNodeMarkers = navigationMarkers.filter((item) => item.type === 'graphNode');
 
     if (!startMarker || !finishMarker) {
       setRouteResult(null);
@@ -2251,51 +2498,31 @@ export default function HydroMap({
       return;
     }
 
-    const graph = cloneGraph(baseWaterGraph);
-    for (const marker of graphNodeMarkers) {
-      const ok = attachPassableNodeToGraph(
-        graph,
-        {
-          id: marker.id,
-          name: marker.name,
-          lat: marker.lat,
-          lng: marker.lng
-        },
-        classifyPoint
-      );
-      if (!ok) {
-        setRouteResult(null);
-        setRouteError(`Узел "${marker.name}" не расположен на проходимой воде`);
-        return;
-      }
+    if (!layers.water) {
+      setRouteResult(null);
+      setRouteError('Включите слой воды для построения водного маршрута');
+      return;
     }
 
-    const orderedWaypoints = [startMarker, ...viaMarkers, finishMarker];
-    const waypointNodeIds: string[] = [];
-    for (let i = 0; i < orderedWaypoints.length; i++) {
-      const marker = orderedWaypoints[i];
-      const waypointNodeId = `wp-${i}-${marker.id}`;
-      const connected = attachPassableNodeToGraph(
-        graph,
-        {
-          id: waypointNodeId,
-          name: marker.name,
-          lat: marker.lat,
-          lng: marker.lng
-        },
-        classifyPoint
-      );
-
-      if (!connected) {
-        setRouteResult(null);
-        setRouteError(`Точка "${marker.name}" не может быть привязана к водной сети`);
-        return;
-      }
-
-      waypointNodeIds.push(waypointNodeId);
+    const startClass = classifyPoint(startMarker.lat, startMarker.lng);
+    if (!startClass.passable) {
+      setRouteResult(null);
+      setRouteError(`Точка "${startMarker.name}" находится вне водной глади`);
+      return;
     }
 
-    const result = buildRouteAcrossWaypoints(graph, waypointNodeIds);
+    const finishClass = classifyPoint(finishMarker.lat, finishMarker.lng);
+    if (!finishClass.passable) {
+      setRouteResult(null);
+      setRouteError(`Точка "${finishMarker.name}" находится вне водной глади`);
+      return;
+    }
+
+    const result = findAutomaticWaterRoute({
+      start: [startMarker.lat, startMarker.lng],
+      end: [finishMarker.lat, finishMarker.lng],
+      classifyPoint
+    });
     if (!result) {
       setRouteResult(null);
       setRouteError('Маршрут по воде между выбранными точками не найден');
@@ -2309,7 +2536,7 @@ export default function HydroMap({
     } catch (_err) {
       // Keep persistence best-effort.
     }
-  }, [navigationMarkers, baseWaterGraph, classifyPoint]);
+  }, [navigationMarkers, classifyPoint, layers.water]);
 
   // Initialize Map
   useEffect(() => {
@@ -2415,6 +2642,14 @@ export default function HydroMap({
       demTileStoreRef: demTileStoreRef,
       mapRef: mapRef,
       isMapInteractingRef: isMapInteractingRef,
+      onTileRendered: (_coords: L.Coords, _tileKey: string, quality: 'preview' | 'full') => {
+        if (quality === 'full') {
+          scheduleRouteGraphRebuild();
+        }
+      },
+      onTileRemoved: () => {
+        routeGraphCacheRef.current = null;
+      },
       zIndex: 100
     });
     waterOverlayRef.current = waterOverlay;
@@ -2443,28 +2678,17 @@ export default function HydroMap({
         if (!layersRef.current.water) return;
         void prefetchVisibleDemTiles(true);
         (waterOverlay as any).redrawInPlace(false);
+        scheduleRouteGraphRebuild();
       }, 100);
     };
 
     map.on('click', (e: L.LeafletMouseEvent) => {
-      const currentMarkers = navigationMarkersRef.current;
-      let markerType: NavigationMarkerType;
-
-      if (e.originalEvent.altKey) {
-        markerType = 'finish';
-      } else if (e.originalEvent.shiftKey) {
-        markerType = 'via';
-      } else if (e.originalEvent.ctrlKey || e.originalEvent.metaKey) {
-        markerType = 'graphNode';
-      } else if (!currentMarkers.some((item) => item.type === 'start')) {
-        markerType = 'start';
-      } else if (!currentMarkers.some((item) => item.type === 'finish')) {
-        markerType = 'finish';
-      } else {
-        markerType = 'via';
-      }
-
-      addNavigationMarker(e.latlng.lat, e.latlng.lng, markerType);
+      const preferredMode: RouteSelectionMode = e.originalEvent.altKey
+        ? 'finish'
+        : e.originalEvent.shiftKey
+          ? 'start'
+          : routeSelectionModeRef.current;
+      selectRoutePoint(e.latlng.lat, e.latlng.lng, preferredMode);
     });
 
     // Track mouse coordinates for dynamic depth & elevation profile
@@ -2523,6 +2747,7 @@ export default function HydroMap({
 
     map.on('moveend', () => {
       settleInteraction();
+      scheduleRouteGraphRebuild();
     });
 
     return () => {
@@ -2541,7 +2766,7 @@ export default function HydroMap({
         mapRef.current = null;
       }
     };
-  }, [prefetchVisibleDemTiles, addNavigationMarker]);
+  }, [prefetchVisibleDemTiles, selectRoutePoint, scheduleRouteGraphRebuild]);
 
   // Sync Base Tile Layer based on viewType
   useEffect(() => {
@@ -2590,11 +2815,13 @@ export default function HydroMap({
     if (layers.water) {
       void prefetchVisibleDemTiles(true);
       waterOverlay.redrawInPlace(true);
+      scheduleRouteGraphRebuild();
     } else {
       waterOverlay.cancelDrawQueue();
       waterOverlay.redrawInPlace(false);
+      setRouteGraphStatus('idle');
     }
-  }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles]);
+  }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles, scheduleRouteGraphRebuild]);
 
   // Sync Vector Flooding and Shallows Features
   useEffect(() => {
@@ -2675,10 +2902,16 @@ export default function HydroMap({
       return;
     }
 
+    L.polyline(routeResult.coordinates, {
+      color: '#1d4ed8',
+      weight: 5,
+      opacity: 0.85
+    }).addTo(routeLayerGroupRef.current!);
+
     routeResult.segments.forEach((segment) => {
       L.polyline([segment.from, segment.to], {
         color: getSurfaceColor(segment.surface),
-        weight: 4,
+        weight: 3,
         opacity: 0.95
       })
         .bindPopup(
@@ -2686,11 +2919,6 @@ export default function HydroMap({
         )
         .addTo(routeLayerGroupRef.current!);
     });
-
-    if (routeResult.coordinates.length > 1) {
-      const routeBounds = L.latLngBounds(routeResult.coordinates as [number, number][]);
-      mapRef.current?.fitBounds(routeBounds, { padding: [40, 40] });
-    }
   }, [routeResult]);
 
   // Sync Shipping and Krasnoyarsk GES Layers
@@ -2781,7 +3009,7 @@ export default function HydroMap({
                 </div>
               ) : (
                 <div className="text-slate-400">
-                  Клик: старт/финиш, Shift+клик: промежуточная, Ctrl+клик: узел
+                  Выберите режим точки и кликните по воде
                 </div>
               )}
             </div>
@@ -2813,6 +3041,46 @@ export default function HydroMap({
 
       {/* 3. NAVIGATION BUTTONS (Yandex Maps Clean White Style) */}
       <div className="absolute top-4 right-4 flex flex-col gap-2 z-20">
+        <div className="bg-white border border-slate-200 rounded-xl shadow-md p-2.5 w-[220px]">
+          <div className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider mb-2">
+            Водный навигатор
+          </div>
+          <div className="grid grid-cols-2 gap-2 mb-2">
+            <button
+              onClick={() => setRouteSelectionMode('start')}
+              className={`px-2 py-1.5 rounded-md text-[11px] font-bold transition-colors ${
+                routeSelectionMode === 'start'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+              }`}
+              title="Выбрать старт маршрута"
+            >
+              Старт
+            </button>
+            <button
+              onClick={() => setRouteSelectionMode('finish')}
+              className={`px-2 py-1.5 rounded-md text-[11px] font-bold transition-colors ${
+                routeSelectionMode === 'finish'
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+              }`}
+              title="Выбрать финиш маршрута"
+            >
+              Финиш
+            </button>
+          </div>
+          <button
+            onClick={clearRouteSelection}
+            className="w-full px-2 py-1.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
+            title="Очистить точки маршрута"
+          >
+            Очистить маршрут
+          </button>
+          <div className="mt-2 text-[10px] text-slate-500">
+            Активный режим: {routeSelectionMode === 'start' ? 'старт' : routeSelectionMode === 'finish' ? 'финиш' : 'авто'}
+          </div>
+        </div>
+
         <div className="flex flex-col bg-white border border-slate-200 rounded-xl shadow-md overflow-hidden">
           <button 
             onClick={handleZoomIn}
