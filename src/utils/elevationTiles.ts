@@ -15,6 +15,10 @@ export interface ViewportBounds {
   west: number;
 }
 
+export interface LoadedTileCoord extends TileCoord {
+  key: string;
+}
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -109,11 +113,21 @@ export class DemTileStore {
   private readonly tileData = new Map<string, Float32Array>();
   private readonly loadingTiles = new Map<string, Promise<Float32Array | null>>();
 
-  async ensureTile(z: number, x: number, y: number): Promise<Float32Array | null> {
+  getNormalizedTileCoord(z: number, x: number, y: number): LoadedTileCoord {
     const safeZoom = clamp(Math.round(z), MIN_DEM_ZOOM, MAX_DEM_ZOOM);
     const safeX = normalizeTileX(Math.floor(x), safeZoom);
     const safeY = clampTileY(Math.floor(y), safeZoom);
-    const key = tileKey(safeZoom, safeX, safeY);
+    return {
+      z: safeZoom,
+      x: safeX,
+      y: safeY,
+      key: tileKey(safeZoom, safeX, safeY)
+    };
+  }
+
+  async ensureTile(z: number, x: number, y: number): Promise<Float32Array | null> {
+    const normalized = this.getNormalizedTileCoord(z, x, y);
+    const { z: safeZoom, x: safeX, y: safeY, key } = normalized;
 
     const cached = this.tileData.get(key);
     if (cached) {
@@ -195,6 +209,29 @@ export class DemTileStore {
     await Promise.all(
       tiles.map(({ z, x, y }) => this.ensureTile(z, x, y).catch(() => null))
     );
+  }
+
+  prefetchTilesAsync(
+    tiles: TileCoord[],
+    onTileLoaded?: (tile: LoadedTileCoord) => void
+  ): void {
+    if (!tiles.length) {
+      return;
+    }
+    for (const tile of tiles) {
+      const normalized = this.getNormalizedTileCoord(tile.z, tile.x, tile.y);
+      const hadTile = this.tileData.has(normalized.key);
+      this.ensureTile(normalized.z, normalized.x, normalized.y)
+        .then((loaded) => {
+          if (!loaded || hadTile || !onTileLoaded) {
+            return;
+          }
+          onTileLoaded(normalized);
+        })
+        .catch(() => {
+          // Keep prefetch best-effort.
+        });
+    }
   }
 }
 

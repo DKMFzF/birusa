@@ -49,3 +49,48 @@ export interface MapLayerConfig {
   stations: boolean; // гидропосты мониторинга
   depth: boolean; // GEBCO/Рельеф дна
 }
+
+export type NavigationMarkerType = 'start' | 'finish' | 'via' | 'graphNode';
+
+export interface NavigationMarker {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  type: NavigationMarkerType;
+}
+
+export type SurfaceType =
+  | 'river'
+  | 'reservoir'
+  | 'lake'
+  | 'shoal'
+  | 'flooded_bank';
+
+export interface WaterRouteEdge {
+  from: string;
+  to: string;
+  distanceKm: number;
+  surface: SurfaceType;
+}
+
+export interface WaterRouteNode {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+}
+
+export interface SurfaceSegment {
+  from: [number, number];
+  to: [number, number];
+  surface: SurfaceType;
+  distanceKm: number;
+}
+
+export interface WaterRouteResult {
+  nodeIds: string[];
+  coordinates: [number, number][];
+  distanceKm: number;
+  segments: SurfaceSegment[];
+}

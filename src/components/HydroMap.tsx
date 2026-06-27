@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { 
   WaterLevelState, 
   WaterLevelsByBody,
@@ -7,7 +7,12 @@ import {
   WeatherData, 
   MonitoringStation, 
   MapLayerConfig, 
-  MapViewType 
+  MapViewType,
+  NavigationMarker,
+  NavigationMarkerType,
+  SurfaceType,
+  WaterRouteNode,
+  WaterRouteResult
 } from '../types';
 import { 
   Maximize2, 
@@ -29,6 +34,13 @@ import {
   formatElevationKey,
   getTilesForBounds
 } from '../utils/elevationTiles';
+import {
+  attachPassableNodeToGraph,
+  buildRouteAcrossWaypoints,
+  buildWaterGraph,
+  WaterGraph,
+  WaterPointClassification
+} from '../utils/waterRouting';
 
 interface HydroMapProps {
   waterState: WaterLevelState;
@@ -284,6 +296,8 @@ const RESERVOIR_INFLUENCE_LIMIT_DEGREES = 0.07;
 const LAKE_INFLUENCE_LIMIT_DEGREES = 0.045;
 const FLOOD_SURFACE_ATTENUATION_PER_DEGREE = 190;
 const MIN_DEPTH_RENDER_ZOOM = 8;
+const MARKERS_STORAGE_KEY = 'hydromap.navigationMarkers.v1';
+const LAST_ROUTE_STORAGE_KEY = 'hydromap.lastRoute.v1';
 
 const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
   { progress: 0.0, elevation: 243.0 },
@@ -632,178 +646,349 @@ const WaterOverlayClass = L.TileLayer.extend({
     const tile = document.createElement('canvas');
     tile.width = 256;
     tile.height = 256;
-    const ctx = tile.getContext('2d')!;
-    
+
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.src = this.getTileUrl(coords);
-    
+
     const tileKey = `${coords.x}:${coords.y}:${coords.z}`;
-    
+
     img.onload = () => {
       if (!this._activeTiles) {
         this._activeTiles = new Map();
       }
       this._activeTiles.set(tileKey, {
         canvas: tile,
-        img: img,
-        coords: coords,
+        img,
+        coords,
         hasWater: false,
-        mask: null
+        mask: null,
+        renderQuality: 'preview',
+        demPending: false,
+        needsDemRedraw: false,
+        tileGeometry: null
       });
-      
-      this._drawTileInPlace(tileKey);
+
+      if (this._isMapInteracting()) {
+        this._drawTileFastPreview(tileKey);
+      } else {
+        this._enqueueTileDraw(tileKey, true, false);
+      }
       done(undefined, tile);
     };
-    
+
     img.onerror = () => {
       done(undefined, tile);
     };
-    
+
     return tile;
+  },
+
+  _isMapInteracting: function() {
+    const interactionRef = this.options.isMapInteractingRef;
+    return Boolean(interactionRef && interactionRef.current);
+  },
+
+  _ensureMask: function(tileData: any, ctx: CanvasRenderingContext2D, size: number): boolean {
+    if (tileData.mask) {
+      return tileData.hasWater;
+    }
+    ctx.drawImage(tileData.img, 0, 0);
+    const imgData = ctx.getImageData(0, 0, 256, 256);
+    const data = imgData.data;
+    const mask = new Uint8Array(size * size);
+    let hasWater = false;
+    for (let i = 0; i < size * size; i++) {
+      const idx = i * 4;
+      if (isOsmWater(data[idx], data[idx + 1], data[idx + 2]) && data[idx + 3] > 0) {
+        mask[i] = 1;
+        hasWater = true;
+      }
+    }
+    tileData.mask = mask;
+    tileData.hasWater = hasWater;
+    return hasWater;
+  },
+
+  _ensureTileGeometry: function(tileData: any, size: number) {
+    if (tileData.tileGeometry) {
+      return tileData.tileGeometry;
+    }
+    const coords = tileData.coords;
+    const pMin = tileToLatLng(coords.x, coords.y, coords.z);
+    const pMax = tileToLatLng(coords.x + 1, coords.y + 1, coords.z);
+    const latMin = Math.min(pMin.lat, pMax.lat);
+    const latMax = Math.max(pMin.lat, pMax.lat);
+    const lngMin = Math.min(pMin.lng, pMax.lng);
+    const lngMax = Math.max(pMin.lng, pMax.lng);
+    const margin = 0.06;
+
+    const activeYeniseySegments: [number, number, number, number, number][] = [];
+    for (let i = 0; i < SMOOTH_YENISEY_COURSE.length - 1; i++) {
+      const p1 = SMOOTH_YENISEY_COURSE[i];
+      const p2 = SMOOTH_YENISEY_COURSE[i + 1];
+      const minSegLat = Math.min(p1[0], p2[0]);
+      const maxSegLat = Math.max(p1[0], p2[0]);
+      const minSegLng = Math.min(p1[1], p2[1]);
+      const maxSegLng = Math.max(p1[1], p2[1]);
+      if (
+        maxSegLat >= latMin - margin &&
+        minSegLat <= latMax + margin &&
+        maxSegLng >= lngMin - margin &&
+        minSegLng <= lngMax + margin
+      ) {
+        activeYeniseySegments.push([p1[0], p1[1], p2[0], p2[1], i]);
+      }
+    }
+
+    const activeReservoirSegments: [number, number, number, number, number][] = [];
+    for (let i = 0; i < SMOOTH_RESERVOIR_COURSE.length - 1; i++) {
+      const p1 = SMOOTH_RESERVOIR_COURSE[i];
+      const p2 = SMOOTH_RESERVOIR_COURSE[i + 1];
+      const minSegLat = Math.min(p1[0], p2[0]);
+      const maxSegLat = Math.max(p1[0], p2[0]);
+      const minSegLng = Math.min(p1[1], p2[1]);
+      const maxSegLng = Math.max(p1[1], p2[1]);
+      if (
+        maxSegLat >= latMin - margin &&
+        minSegLat <= latMax + margin &&
+        maxSegLng >= lngMin - margin &&
+        minSegLng <= lngMax + margin
+      ) {
+        activeReservoirSegments.push([p1[0], p1[1], p2[0], p2[1], i]);
+      }
+    }
+
+    const n = Math.pow(2, coords.z);
+    const tileLngMin = (coords.x / n) * 360 - 180;
+    const tileLngMax = ((coords.x + 1) / n) * 360 - 180;
+    const lngStep = (tileLngMax - tileLngMin) / size;
+
+    const rowLats = new Float64Array(size);
+    for (let py = 0; py < size; py++) {
+      const ty = coords.y + py / size;
+      const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty / n))));
+      rowLats[py] = (latRad * 180) / Math.PI;
+    }
+
+    tileData.tileGeometry = {
+      rowLats,
+      tileLngMin,
+      lngStep,
+      activeReservoirSegments,
+      activeYeniseySegments
+    };
+    return tileData.tileGeometry;
+  },
+
+  _drawTileFastPreview: function(tileKey: string) {
+    if (!this._activeTiles) return;
+    const tileData = this._activeTiles.get(tileKey);
+    if (!tileData) return;
+    const ctx = tileData.canvas.getContext('2d');
+    if (!ctx) return;
+    const size = 256;
+    const baseAlpha = 205;
+    try {
+      if (!this._ensureMask(tileData, ctx, size)) {
+        ctx.clearRect(0, 0, 256, 256);
+        return;
+      }
+      const outputImgData = ctx.createImageData(size, size);
+      const outData = outputImgData.data;
+      const mask = tileData.mask as Uint8Array;
+      for (let i = 0; i < size * size; i++) {
+        const idx = i * 4;
+        if (!mask[i]) continue;
+        outData[idx] = 37;
+        outData[idx + 1] = 99;
+        outData[idx + 2] = 235;
+        outData[idx + 3] = baseAlpha;
+      }
+      ctx.clearRect(0, 0, 256, 256);
+      ctx.putImageData(outputImgData, 0, 0);
+      tileData.renderQuality = 'preview';
+      const tileCanvasCacheRef = this.options.tileCanvasCacheRef;
+      if (tileCanvasCacheRef && tileCanvasCacheRef.current) {
+        tileCanvasCacheRef.current.set(tileKey, tileData.canvas);
+      }
+    } catch (_err) {
+      ctx.clearRect(0, 0, 256, 256);
+    }
+  },
+
+  _getTilePriority: function(tileData: any): number {
+    const mapRef = this.options.mapRef;
+    const map: L.Map | null = mapRef ? mapRef.current : null;
+    if (!map) return 0;
+    const center = map.getCenter();
+    const z = tileData.coords.z;
+    const n = Math.pow(2, z);
+    const centerX = ((center.lng + 180) / 360) * n;
+    const latRad = (center.lat * Math.PI) / 180;
+    const centerY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+    return Math.abs(centerX - tileData.coords.x) + Math.abs(centerY - tileData.coords.y);
+  },
+
+  _processDrawQueue: function() {
+    this._drawRaf = null;
+    if (!this._activeTiles || !this._drawQueue || this._drawQueue.size === 0) {
+      return;
+    }
+
+    const queueEntries = Array.from(this._drawQueue.entries());
+    queueEntries.sort((a: any, b: any) => a[1].priority - b[1].priority);
+
+    const batchSize = 3;
+    for (let i = 0; i < Math.min(batchSize, queueEntries.length); i++) {
+      const entry = queueEntries[i] as any;
+      const tileKey = entry[0] as string;
+      const meta = entry[1] as any;
+      this._drawQueue.delete(tileKey);
+      const tileData = this._activeTiles.get(tileKey);
+      if (!tileData) continue;
+      if (!meta.forceFull && tileData.renderQuality === 'full' && !tileData.needsDemRedraw) {
+        continue;
+      }
+      if (this._isMapInteracting()) {
+        this._drawTileFastPreview(tileKey);
+      } else {
+        this._drawTileInPlace(tileKey);
+      }
+    }
+
+    if (this._drawQueue.size > 0) {
+      this._drawRaf = window.requestAnimationFrame(() => this._processDrawQueue());
+    }
+  },
+
+  _enqueueTileDraw: function(tileKey: string, forceFull = false, highPriority = false) {
+    if (!this._activeTiles) return;
+    const tileData = this._activeTiles.get(tileKey);
+    if (!tileData) return;
+    if (!this._drawQueue) {
+      this._drawQueue = new Map();
+    }
+    if (!forceFull && tileData.renderQuality === 'full' && !tileData.needsDemRedraw) {
+      return;
+    }
+    const existing = this._drawQueue.get(tileKey);
+    const priority = highPriority ? -1 : this._getTilePriority(tileData);
+    this._drawQueue.set(tileKey, {
+      forceFull: forceFull || Boolean(existing && existing.forceFull),
+      priority: existing ? Math.min(existing.priority, priority) : priority
+    });
+    if (this._drawRaf === null || this._drawRaf === undefined) {
+      this._drawRaf = window.requestAnimationFrame(() => this._processDrawQueue());
+    }
+  },
+
+  enqueueTileByCoords: function(coords: { z: number; x: number; y: number }) {
+    if (!this._activeTiles) return;
+    const tileKey = `${coords.x}:${coords.y}:${coords.z}`;
+    const tileData = this._activeTiles.get(tileKey);
+    if (!tileData) return;
+    tileData.needsDemRedraw = true;
+    this._enqueueTileDraw(tileKey, true, false);
+  },
+
+  cancelDrawQueue: function() {
+    if (this._drawRaf !== null && this._drawRaf !== undefined) {
+      window.cancelAnimationFrame(this._drawRaf);
+      this._drawRaf = null;
+    }
+    if (this._drawQueue) {
+      this._drawQueue.clear();
+    }
   },
 
   _drawTileInPlace: function(tileKey: string) {
     if (!this._activeTiles) return;
     const tileData = this._activeTiles.get(tileKey);
     if (!tileData) return;
-    
-    const { canvas, img, coords } = tileData;
-    const ctx = canvas.getContext('2d')!;
-    const size = 256;
-    
-    // Draw original image to read pixels
-    ctx.drawImage(img, 0, 0);
-    
-    try {
-      const imgData = ctx.getImageData(0, 0, 256, 256);
-      const data = imgData.data;
-      
-      const levelsByBodyRef = this.options.levelsByBodyRef;
-      const levelsByBody = levelsByBodyRef ? levelsByBodyRef.current : DEFAULT_LEVELS_BY_BODY;
-      const demTileStoreRef = this.options.demTileStoreRef;
-      const demStore: DemTileStore | undefined = demTileStoreRef ? demTileStoreRef.current : undefined;
-      let demTileData = demStore ? demStore.getLoadedTile(coords.z, coords.x, coords.y) : null;
+    if (this._isMapInteracting()) {
+      this._drawTileFastPreview(tileKey);
+      return;
+    }
 
-      if (!demTileData && demStore) {
-        demStore.ensureTile(coords.z, coords.x, coords.y)
-          .then(() => {
-            if (this._activeTiles && this._activeTiles.has(tileKey)) {
-              this._drawTileInPlace(tileKey);
-            }
-          })
-          .catch(() => {
-            // Keep fallback rendering if DEM tile failed to load
-          });
-      }
-      
-      // Compute mask if not already cached
-      if (!tileData.mask) {
-        const mask = new Uint8Array(size * size);
-        let hasWater = false;
-        for (let i = 0; i < size * size; i++) {
-          const idx = i * 4;
-          if (isOsmWater(data[idx], data[idx + 1], data[idx + 2]) && data[idx + 3] > 0) {
-            mask[i] = 1;
-            hasWater = true;
-          }
-        }
-        tileData.mask = mask;
-        tileData.hasWater = hasWater;
-      }
-      
-      if (!tileData.hasWater) {
+    const { canvas, coords } = tileData;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const size = 256;
+
+    try {
+      if (!this._ensureMask(tileData, ctx, size)) {
         ctx.clearRect(0, 0, 256, 256);
         return;
       }
-      
-      const mask = tileData.mask;
-      
-      // Get tile lat/lng bounding box to filter active course segments
-      const pMin = tileToLatLng(coords.x, coords.y, coords.z);
-      const pMax = tileToLatLng(coords.x + 1, coords.y + 1, coords.z);
-      const latMin = Math.min(pMin.lat, pMax.lat);
-      const latMax = Math.max(pMin.lat, pMax.lat);
-      const lngMin = Math.min(pMin.lng, pMax.lng);
-      const lngMax = Math.max(pMin.lng, pMax.lng);
+      const mask = tileData.mask as Uint8Array;
 
-      // Margin of 0.06 degrees (about 6.6km) to account for river proximity
-      const margin = 0.06;
-      
-      const activeYeniseySegments: [number, number, number, number, number][] = [];
-      for (let i = 0; i < SMOOTH_YENISEY_COURSE.length - 1; i++) {
-        const p1 = SMOOTH_YENISEY_COURSE[i];
-        const p2 = SMOOTH_YENISEY_COURSE[i + 1];
-        const minSegLat = Math.min(p1[0], p2[0]);
-        const maxSegLat = Math.max(p1[0], p2[0]);
-        const minSegLng = Math.min(p1[1], p2[1]);
-        const maxSegLng = Math.max(p1[1], p2[1]);
-        
-        if (maxSegLat >= latMin - margin && minSegLat <= latMax + margin &&
-            maxSegLng >= lngMin - margin && minSegLng <= lngMax + margin) {
-          activeYeniseySegments.push([p1[0], p1[1], p2[0], p2[1], i]);
-        }
+      const levelsByBodyRef = this.options.levelsByBodyRef;
+      const levelsByBody = levelsByBodyRef ? levelsByBodyRef.current : DEFAULT_LEVELS_BY_BODY;
+      const normalizedLevels = normalizeLevelsByBody(levelsByBody);
+
+      const demTileStoreRef = this.options.demTileStoreRef;
+      const demStore: DemTileStore | undefined = demTileStoreRef ? demTileStoreRef.current : undefined;
+      const demTileData = demStore ? demStore.getLoadedTile(coords.z, coords.x, coords.y) : null;
+
+      if (!demTileData && demStore && !tileData.demPending) {
+        tileData.demPending = true;
+        demStore.ensureTile(coords.z, coords.x, coords.y)
+          .then((loaded) => {
+            tileData.demPending = false;
+            if (!loaded) return;
+            if (this._activeTiles && this._activeTiles.has(tileKey)) {
+              const currentTile = this._activeTiles.get(tileKey);
+              if (!currentTile) return;
+              currentTile.needsDemRedraw = true;
+              this._enqueueTileDraw(tileKey, true, false);
+            }
+          })
+          .catch(() => {
+            tileData.demPending = false;
+          });
       }
 
-      const activeReservoirSegments: [number, number, number, number, number][] = [];
-      for (let i = 0; i < SMOOTH_RESERVOIR_COURSE.length - 1; i++) {
-        const p1 = SMOOTH_RESERVOIR_COURSE[i];
-        const p2 = SMOOTH_RESERVOIR_COURSE[i + 1];
-        const minSegLat = Math.min(p1[0], p2[0]);
-        const maxSegLat = Math.max(p1[0], p2[0]);
-        const minSegLng = Math.min(p1[1], p2[1]);
-        const maxSegLng = Math.max(p1[1], p2[1]);
-        
-        if (maxSegLat >= latMin - margin && minSegLat <= latMax + margin &&
-            maxSegLng >= lngMin - margin && minSegLng <= lngMax + margin) {
-          activeReservoirSegments.push([p1[0], p1[1], p2[0], p2[1], i]);
-        }
-      }
+      const tileGeometry = this._ensureTileGeometry(tileData, size);
+      const rowLats = tileGeometry.rowLats as Float64Array;
+      const tileLngMin = tileGeometry.tileLngMin as number;
+      const lngStep = tileGeometry.lngStep as number;
+      const activeReservoirSegments = tileGeometry.activeReservoirSegments as [number, number, number, number, number][];
+      const activeYeniseySegments = tileGeometry.activeYeniseySegments as [number, number, number, number, number][];
 
-      // Precalculate latitudes and longitudes for every pixel fast to avoid sinh/atan in inner loop
-      const n = Math.pow(2, coords.z);
-      const tileLngMin = (coords.x / n) * 360 - 180;
-      const tileLngMax = ((coords.x + 1) / n) * 360 - 180;
-      const lngStep = (tileLngMax - tileLngMin) / size;
-
-      const rowLats = new Float64Array(size);
-      for (let py = 0; py < size; py++) {
-        const ty = coords.y + py / size;
-        const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty / n))));
-        rowLats[py] = (latRad * 180) / Math.PI;
-      }
-
-      // Build the finished tile output
       const outputImgData = ctx.createImageData(size, size);
       const outData = outputImgData.data;
-      
-      const baseAlpha = 205; // 80% opacity for normal waterbodies
-      const floodAlpha = 140; // 55% semi-transparent for flooded shores (revealing buildings/streets)
+      const baseAlpha = 205;
+      const floodAlpha = 140;
+      const shouldRenderDepth = coords.z >= MIN_DEPTH_RENDER_ZOOM;
 
-      // Elevation-driven flood fill: water expands from OSM seeds only where water surface is above terrain.
       const floodedMask = new Uint8Array(size * size);
       const queue = new Int32Array(size * size);
       let qHead = 0;
       let qTail = 0;
-      const normalizedLevels = normalizeLevelsByBody(levelsByBody);
-      const shouldRenderDepth = coords.z >= MIN_DEPTH_RENDER_ZOOM;
+
       const floodDepthCache = new Float32Array(size * size);
       floodDepthCache.fill(Number.NaN);
+      const floodThresholdCache = new Float32Array(size * size);
+      floodThresholdCache.fill(Number.NaN);
       const channelDepthCache = new Float32Array(size * size);
       channelDepthCache.fill(Number.NaN);
 
-      const getFloodDepthForPixel = (pixelIndex: number): number => {
-        const cached = floodDepthCache[pixelIndex];
-        if (!Number.isNaN(cached)) {
-          return cached;
+      const ensurePixelValues = (pixelIndex: number) => {
+        if (!Number.isNaN(floodDepthCache[pixelIndex]) && !Number.isNaN(floodThresholdCache[pixelIndex])) {
+          return;
         }
-
         const px = pixelIndex % size;
         const py = Math.floor(pixelIndex / size);
         const lat = rowLats[py];
         const lng = tileLngMin + px * lngStep;
-
-        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
+        const fastTerrain = getStaticLandElevationFast(
+          lat,
+          lng,
+          activeReservoirSegments,
+          activeYeniseySegments,
+          levelsByBody
+        );
         const floodContext = resolveSurfaceContext(
           lat,
           lng,
@@ -814,9 +999,10 @@ const WaterOverlayClass = L.TileLayer.extend({
         const waterSurface = floodContext.floodSurfaceElevation;
         if (!Number.isFinite(waterSurface)) {
           floodDepthCache[pixelIndex] = Number.NEGATIVE_INFINITY;
-          return floodDepthCache[pixelIndex];
+          floodThresholdCache[pixelIndex] = Number.POSITIVE_INFINITY;
+          channelDepthCache[pixelIndex] = 0;
+          return;
         }
-
         let groundElevation = fastTerrain.groundElevation;
         if (demTileData) {
           const demElevation = demTileData[pixelIndex];
@@ -824,32 +1010,18 @@ const WaterOverlayClass = L.TileLayer.extend({
             groundElevation = Math.round(demElevation);
           }
         }
-
         floodDepthCache[pixelIndex] = waterSurface - groundElevation;
+        floodThresholdCache[pixelIndex] = getFloodDepthThreshold(floodContext);
+        channelDepthCache[pixelIndex] = Math.max(0, getLocalChannelDepth(floodContext));
+      };
+
+      const getFloodDepthForPixel = (pixelIndex: number): number => {
+        ensurePixelValues(pixelIndex);
         return floodDepthCache[pixelIndex];
       };
 
       const getChannelDepthForPixel = (pixelIndex: number): number => {
-        const cached = channelDepthCache[pixelIndex];
-        if (!Number.isNaN(cached)) {
-          return cached;
-        }
-
-        const px = pixelIndex % size;
-        const py = Math.floor(pixelIndex / size);
-        const lat = rowLats[py];
-        const lng = tileLngMin + px * lngStep;
-
-        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
-        const floodContext = resolveSurfaceContext(
-          lat,
-          lng,
-          normalizedLevels,
-          fastTerrain.rivResult,
-          fastTerrain.resResult
-        );
-
-        channelDepthCache[pixelIndex] = Math.max(0, getLocalChannelDepth(floodContext));
+        ensurePixelValues(pixelIndex);
         return channelDepthCache[pixelIndex];
       };
 
@@ -858,15 +1030,12 @@ const WaterOverlayClass = L.TileLayer.extend({
           return [37, 99, 235];
         }
         const safeDepth = Math.max(0, Number.isFinite(depth) ? depth : 0);
-        // shoal: pure cyan up to 2m, then gradient to blue and dark-blue
         const shoal: [number, number, number] = [153, 233, 255];
         const blue: [number, number, number] = [37, 99, 235];
         const deepBlue: [number, number, number] = [15, 43, 143];
         if (safeDepth <= 2) {
           return shoal;
         }
-
-        // 2..8m: cyan -> blue
         if (safeDepth <= 8) {
           const t = (safeDepth - 2) / 6;
           return [
@@ -875,8 +1044,6 @@ const WaterOverlayClass = L.TileLayer.extend({
             Math.round(shoal[2] + (blue[2] - shoal[2]) * t)
           ];
         }
-
-        // >8m: blue -> deep blue
         const t = Math.max(0, Math.min(1, (safeDepth - 8) / 12));
         return [
           Math.round(blue[0] + (deepBlue[0] - blue[0]) * t),
@@ -890,13 +1057,7 @@ const WaterOverlayClass = L.TileLayer.extend({
         if (!Number.isFinite(floodDepth)) {
           return false;
         }
-        const px = pixelIndex % size;
-        const py = Math.floor(pixelIndex / size);
-        const lat = rowLats[py];
-        const lng = tileLngMin + px * lngStep;
-        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
-        const floodContext = resolveSurfaceContext(lat, lng, normalizedLevels, fastTerrain.rivResult, fastTerrain.resResult);
-        return floodDepth > getFloodDepthThreshold(floodContext);
+        return floodDepth > floodThresholdCache[pixelIndex];
       };
 
       for (let i = 0; i < size * size; i++) {
@@ -940,54 +1101,53 @@ const WaterOverlayClass = L.TileLayer.extend({
           }
         }
       }
-      
+
       for (let i = 0; i < size * size; i++) {
         const idx = i * 4;
-        if (floodedMask[i]) {
-          let depthForColor: number;
-          if (mask[i]) {
-            const channelDepth = getChannelDepthForPixel(i);
-            const floodDepth = getFloodDepthForPixel(i);
-            const safeFloodDepth = Number.isFinite(floodDepth) ? Math.max(0, floodDepth) : 0;
-            // Hybrid approach: keep bathymetry as primary source, but retain part of
-            // local flood depth behavior from the previous version for visual realism.
-            depthForColor = channelDepth * 0.75 + safeFloodDepth * 0.25;
-          } else {
-            depthForColor = getFloodDepthForPixel(i);
-          }
-          const color = getWaterColorByDepth(depthForColor);
-          if (mask[i]) {
-            outData[idx] = color[0];
-            outData[idx + 1] = color[1];
-            outData[idx + 2] = color[2];
-            outData[idx + 3] = baseAlpha;
-          } else {
-            outData[idx] = color[0];
-            outData[idx + 1] = color[1];
-            outData[idx + 2] = color[2];
-            outData[idx + 3] = floodAlpha;
-          }
-        } else {
-          outData[idx + 3] = 0; // completely transparent for dry land
+        if (!floodedMask[i]) {
+          outData[idx + 3] = 0;
+          continue;
         }
+        let depthForColor: number;
+        if (mask[i]) {
+          const channelDepth = getChannelDepthForPixel(i);
+          const floodDepth = getFloodDepthForPixel(i);
+          const safeFloodDepth = Number.isFinite(floodDepth) ? Math.max(0, floodDepth) : 0;
+          depthForColor = channelDepth * 0.75 + safeFloodDepth * 0.25;
+        } else {
+          depthForColor = getFloodDepthForPixel(i);
+        }
+        const color = getWaterColorByDepth(depthForColor);
+        outData[idx] = color[0];
+        outData[idx + 1] = color[1];
+        outData[idx + 2] = color[2];
+        outData[idx + 3] = mask[i] ? baseAlpha : floodAlpha;
       }
-      
+
       ctx.clearRect(0, 0, 256, 256);
       ctx.putImageData(outputImgData, 0, 0);
-      
+      tileData.renderQuality = 'full';
+      tileData.needsDemRedraw = false;
       const tileCanvasCacheRef = this.options.tileCanvasCacheRef;
       if (tileCanvasCacheRef && tileCanvasCacheRef.current) {
         tileCanvasCacheRef.current.set(tileKey, canvas);
       }
-    } catch (e) {
+    } catch (_err) {
       ctx.clearRect(0, 0, 256, 256);
     }
   },
 
-  redrawInPlace: function() {
+  redrawInPlace: function(forceFull = false) {
     if (!this._activeTiles) return;
     this._activeTiles.forEach((tileData: any, tileKey: string) => {
-      this._drawTileInPlace(tileKey);
+      if (forceFull) {
+        tileData.renderQuality = 'preview';
+      }
+      if (this._isMapInteracting()) {
+        this._drawTileFastPreview(tileKey);
+      } else {
+        this._enqueueTileDraw(tileKey, forceFull, true);
+      }
     });
   },
 
@@ -995,7 +1155,10 @@ const WaterOverlayClass = L.TileLayer.extend({
     if (!this._activeTiles) return;
     const tileKey = `${coords.x}:${coords.y}:${coords.z}`;
     this._activeTiles.delete(tileKey);
-    
+    if (this._drawQueue) {
+      this._drawQueue.delete(tileKey);
+    }
+
     const tileCanvasCacheRef = this.options.tileCanvasCacheRef;
     if (tileCanvasCacheRef && tileCanvasCacheRef.current) {
       tileCanvasCacheRef.current.delete(tileKey);
@@ -1749,6 +1912,48 @@ function calculateGeoProfile(
   };
 }
 
+function getDefaultMarkerName(type: NavigationMarkerType, currentCount: number): string {
+  if (type === 'start') return 'Старт';
+  if (type === 'finish') return 'Финиш';
+  if (type === 'graphNode') return `Узел ${currentCount + 1}`;
+  return `Точка ${currentCount + 1}`;
+}
+
+function getMarkerColor(type: NavigationMarkerType): string {
+  if (type === 'start') return '#22c55e';
+  if (type === 'finish') return '#ef4444';
+  if (type === 'via') return '#f59e0b';
+  return '#3b82f6';
+}
+
+function getSurfaceColor(surface: SurfaceType): string {
+  switch (surface) {
+    case 'shoal':
+      return '#f59e0b';
+    case 'flooded_bank':
+      return '#e11d48';
+    case 'reservoir':
+      return '#0ea5e9';
+    case 'lake':
+      return '#8b5cf6';
+    case 'river':
+    default:
+      return '#2563eb';
+  }
+}
+
+function cloneGraph(graph: WaterGraph): WaterGraph {
+  const nodes = new Map<string, WaterRouteNode>();
+  const edgesByNode = new Map<string, any[]>();
+  graph.nodes.forEach((value, key) => {
+    nodes.set(key, { ...value });
+  });
+  graph.edgesByNode.forEach((edges, key) => {
+    edgesByNode.set(key, edges.map((edge) => ({ ...edge })));
+  });
+  return { nodes, edgesByNode } as WaterGraph;
+}
+
 export default function HydroMap({
   waterState,
   iceState,
@@ -1769,6 +1974,8 @@ export default function HydroMap({
   const floodGroupRef = useRef<L.LayerGroup | null>(null);
   const iceGroupRef = useRef<L.LayerGroup | null>(null);
   const flowGroupRef = useRef<L.LayerGroup | null>(null);
+  const navMarkersGroupRef = useRef<L.LayerGroup | null>(null);
+  const routeLayerGroupRef = useRef<L.LayerGroup | null>(null);
 
   const [hoverInfo, setHoverInfo] = useState<{
     lat: number;
@@ -1782,17 +1989,56 @@ export default function HydroMap({
 
   const [zoom, setZoom] = useState<number>(5);
   const relativeWaterLevel = waterState.currentLevel - NORMAL_GAUGE_LEVEL;
+  const [navigationMarkers, setNavigationMarkers] = useState<NavigationMarker[]>([]);
+  const [routeResult, setRouteResult] = useState<WaterRouteResult | null>(null);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  const navigationMarkersRef = useRef<NavigationMarker[]>([]);
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
   const elevationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const interactionSettleTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const hoveredLatLngRef = useRef<{ lat: number; lng: number } | null>(null);
   const demTileStoreRef = useRef<DemTileStore>(new DemTileStore());
+  const isMapInteractingRef = useRef(false);
   const currentZoomRef = useRef(zoom);
 
   useEffect(() => {
     currentZoomRef.current = zoom;
   }, [zoom]);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(MARKERS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as NavigationMarker[];
+      if (!Array.isArray(parsed)) return;
+      setNavigationMarkers(parsed.filter((item) => item && typeof item.id === 'string'));
+    } catch (_err) {
+      // Keep startup resilient if storage is malformed.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as WaterRouteResult;
+      if (!parsed || !Array.isArray(parsed.coordinates)) return;
+      setRouteResult(parsed);
+    } catch (_err) {
+      // Keep startup resilient if storage is malformed.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MARKERS_STORAGE_KEY, JSON.stringify(navigationMarkers));
+    } catch (_err) {
+      // Keep updates best-effort.
+    }
+    navigationMarkersRef.current = navigationMarkers;
+  }, [navigationMarkers]);
 
   const getRealElevationValue = useCallback((lat: number, lng: number): number | null => {
     const key = formatElevationKey(lat, lng);
@@ -1856,9 +2102,76 @@ export default function HydroMap({
     layersRef.current = layers;
   }, [layers]);
 
+  const classifyPoint = useCallback((lat: number, lng: number): WaterPointClassification => {
+    const attrs = getWaterBodyAttributes(lat, lng, levelsByBodyRef.current);
+    if (!attrs || !attrs.isWater || attrs.depth <= 0) {
+      return {
+        passable: false,
+        surface: 'river'
+      };
+    }
+    if (attrs.zoneType === 'shoal') {
+      return { passable: true, surface: 'shoal' };
+    }
+    if (attrs.zoneType === 'flooded_bank') {
+      return { passable: true, surface: 'flooded_bank' };
+    }
+    if (attrs.zoneName.includes('водохранилище')) {
+      return { passable: true, surface: 'reservoir' };
+    }
+    if (attrs.zoneName.includes('Озеро')) {
+      return { passable: true, surface: 'lake' };
+    }
+    return { passable: true, surface: 'river' };
+  }, []);
+
+  const routeCourses = useMemo<[number, number][][]>(() => {
+    const lakeTagar = generateOvalPolygon([53.59, 92.25], 0.008, 0.015, 22);
+    const lakeShira = generateOvalPolygon([54.49, 90.21], 0.026, 0.048, 28);
+    const lakeBeleWest = generateOvalPolygon([54.66, 90.10], 0.024, 0.045, 24);
+    const lakeBeleEast = generateOvalPolygon([54.63, 90.22], 0.022, 0.055, 24);
+    return [
+      SMOOTH_YENISEY_COURSE,
+      SMOOTH_RESERVOIR_COURSE,
+      lakeTagar,
+      lakeShira,
+      lakeBeleWest,
+      lakeBeleEast
+    ];
+  }, []);
+
+  const baseWaterGraph = useMemo(() => {
+    return buildWaterGraph({
+      courses: routeCourses,
+      classifyPoint
+    });
+  }, [routeCourses, classifyPoint, waterState.levelsByBody]);
+
+  const addNavigationMarker = useCallback((lat: number, lng: number, type: NavigationMarkerType) => {
+    setNavigationMarkers((prev) => {
+      const defaultName = getDefaultMarkerName(type, prev.length);
+      const name = window.prompt('Название точки', defaultName);
+      if (!name) {
+        return prev;
+      }
+      const marker: NavigationMarker = {
+        id: `m-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+        name,
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        type
+      };
+
+      if (type === 'start' || type === 'finish') {
+        return [...prev.filter((item) => item.type !== type), marker];
+      }
+      return [...prev, marker];
+    });
+  }, []);
+
   const tileCanvasCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const waterOverlayRef = useRef<L.TileLayer | null>(null);
-  const prefetchVisibleDemTiles = useCallback(async (forceRedraw = false) => {
+  const prefetchVisibleDemTiles = useCallback((enqueueOnTileLoad = false) => {
     const map = mapRef.current;
     if (!map) return;
 
@@ -1871,11 +2184,14 @@ export default function HydroMap({
     }, map.getZoom(), 120);
 
     if (!tiles.length) return;
-    await demTileStoreRef.current.prefetchTiles(tiles);
-
-    if (forceRedraw && waterOverlayRef.current) {
-      (waterOverlayRef.current as any).redrawInPlace();
-    }
+    demTileStoreRef.current.prefetchTilesAsync(tiles, (loadedTile) => {
+      if (!enqueueOnTileLoad || !layersRef.current.water) {
+        return;
+      }
+      const waterOverlay = waterOverlayRef.current as any;
+      if (!waterOverlay) return;
+      waterOverlay.enqueueTileByCoords(loadedTile);
+    });
   }, []);
 
   const fetchElevationOnHoverRef = useRef(fetchElevationOnHover);
@@ -1922,6 +2238,78 @@ export default function HydroMap({
       isLoading: false
     });
   }, [fetchedElevations, waterState.levelsByBody, zoom, layers.water, getRealElevationValue]);
+
+  useEffect(() => {
+    const startMarker = navigationMarkers.find((item) => item.type === 'start');
+    const finishMarker = navigationMarkers.find((item) => item.type === 'finish');
+    const viaMarkers = navigationMarkers.filter((item) => item.type === 'via');
+    const graphNodeMarkers = navigationMarkers.filter((item) => item.type === 'graphNode');
+
+    if (!startMarker || !finishMarker) {
+      setRouteResult(null);
+      setRouteError(null);
+      return;
+    }
+
+    const graph = cloneGraph(baseWaterGraph);
+    for (const marker of graphNodeMarkers) {
+      const ok = attachPassableNodeToGraph(
+        graph,
+        {
+          id: marker.id,
+          name: marker.name,
+          lat: marker.lat,
+          lng: marker.lng
+        },
+        classifyPoint
+      );
+      if (!ok) {
+        setRouteResult(null);
+        setRouteError(`Узел "${marker.name}" не расположен на проходимой воде`);
+        return;
+      }
+    }
+
+    const orderedWaypoints = [startMarker, ...viaMarkers, finishMarker];
+    const waypointNodeIds: string[] = [];
+    for (let i = 0; i < orderedWaypoints.length; i++) {
+      const marker = orderedWaypoints[i];
+      const waypointNodeId = `wp-${i}-${marker.id}`;
+      const connected = attachPassableNodeToGraph(
+        graph,
+        {
+          id: waypointNodeId,
+          name: marker.name,
+          lat: marker.lat,
+          lng: marker.lng
+        },
+        classifyPoint
+      );
+
+      if (!connected) {
+        setRouteResult(null);
+        setRouteError(`Точка "${marker.name}" не может быть привязана к водной сети`);
+        return;
+      }
+
+      waypointNodeIds.push(waypointNodeId);
+    }
+
+    const result = buildRouteAcrossWaypoints(graph, waypointNodeIds);
+    if (!result) {
+      setRouteResult(null);
+      setRouteError('Маршрут по воде между выбранными точками не найден');
+      return;
+    }
+
+    setRouteResult(result);
+    setRouteError(null);
+    try {
+      localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(result));
+    } catch (_err) {
+      // Keep persistence best-effort.
+    }
+  }, [navigationMarkers, baseWaterGraph, classifyPoint]);
 
   // Initialize Map
   useEffect(() => {
@@ -2014,6 +2402,8 @@ export default function HydroMap({
     floodGroupRef.current = L.layerGroup().addTo(map);
     iceGroupRef.current = L.layerGroup().addTo(map);
     flowGroupRef.current = L.layerGroup().addTo(map);
+    navMarkersGroupRef.current = L.layerGroup().addTo(map);
+    routeLayerGroupRef.current = L.layerGroup().addTo(map);
 
     // Persistent Water Overlay
     const waterOverlay = new (WaterOverlayClass as any)('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -2023,6 +2413,8 @@ export default function HydroMap({
       levelsByBodyRef: levelsByBodyRef,
       tileCanvasCacheRef: tileCanvasCacheRef,
       demTileStoreRef: demTileStoreRef,
+      mapRef: mapRef,
+      isMapInteractingRef: isMapInteractingRef,
       zIndex: 100
     });
     waterOverlayRef.current = waterOverlay;
@@ -2036,6 +2428,44 @@ export default function HydroMap({
 
     waterOverlay.addTo(map);
     void prefetchVisibleDemTiles(false);
+
+    const startInteraction = () => {
+      isMapInteractingRef.current = true;
+      (waterOverlay as any).cancelDrawQueue();
+    };
+
+    const settleInteraction = () => {
+      if (interactionSettleTimeoutRef.current) {
+        clearTimeout(interactionSettleTimeoutRef.current);
+      }
+      interactionSettleTimeoutRef.current = setTimeout(() => {
+        isMapInteractingRef.current = false;
+        if (!layersRef.current.water) return;
+        void prefetchVisibleDemTiles(true);
+        (waterOverlay as any).redrawInPlace(false);
+      }, 100);
+    };
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const currentMarkers = navigationMarkersRef.current;
+      let markerType: NavigationMarkerType;
+
+      if (e.originalEvent.altKey) {
+        markerType = 'finish';
+      } else if (e.originalEvent.shiftKey) {
+        markerType = 'via';
+      } else if (e.originalEvent.ctrlKey || e.originalEvent.metaKey) {
+        markerType = 'graphNode';
+      } else if (!currentMarkers.some((item) => item.type === 'start')) {
+        markerType = 'start';
+      } else if (!currentMarkers.some((item) => item.type === 'finish')) {
+        markerType = 'finish';
+      } else {
+        markerType = 'via';
+      }
+
+      addNavigationMarker(e.latlng.lat, e.latlng.lng, markerType);
+    });
 
     // Track mouse coordinates for dynamic depth & elevation profile
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
@@ -2082,31 +2512,36 @@ export default function HydroMap({
       setHoverInfo(null);
     });
 
+    map.on('zoomstart', startInteraction);
+    map.on('movestart', startInteraction);
+
     // Handle zoomend to dynamically scale river widths
     map.on('zoomend', () => {
       setZoom(map.getZoom());
-      if (layersRef.current.water) {
-        void prefetchVisibleDemTiles(true);
-      }
+      settleInteraction();
     });
 
     map.on('moveend', () => {
-      if (layersRef.current.water) {
-        void prefetchVisibleDemTiles(true);
-      }
+      settleInteraction();
     });
 
     return () => {
+      if (interactionSettleTimeoutRef.current) {
+        clearTimeout(interactionSettleTimeoutRef.current);
+      }
       if (mapRef.current) {
         map.off('resize', recenterVerticalScale);
         map.off('zoom', recenterVerticalScale);
         map.off('zoom', updateVerticalScale);
         map.off('move', updateVerticalScale);
+        map.off('zoomstart', startInteraction);
+        map.off('movestart', startInteraction);
+        map.off('click');
         mapRef.current.remove();
         mapRef.current = null;
       }
     };
-  }, [prefetchVisibleDemTiles]);
+  }, [prefetchVisibleDemTiles, addNavigationMarker]);
 
   // Sync Base Tile Layer based on viewType
   useEffect(() => {
@@ -2154,8 +2589,10 @@ export default function HydroMap({
     
     if (layers.water) {
       void prefetchVisibleDemTiles(true);
+      waterOverlay.redrawInPlace(true);
     } else {
-      waterOverlay.redrawInPlace();
+      waterOverlay.cancelDrawQueue();
+      waterOverlay.redrawInPlace(false);
     }
   }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles]);
 
@@ -2198,6 +2635,63 @@ export default function HydroMap({
     if (markersGroupRef.current) markersGroupRef.current.clearLayers();
     // Hydropost map info is intentionally hidden.
   }, [layers.stations, stations, selectedStationId]);
+
+  useEffect(() => {
+    if (!navMarkersGroupRef.current) return;
+    navMarkersGroupRef.current.clearLayers();
+
+    navigationMarkers.forEach((marker, index) => {
+      const icon = L.divIcon({
+        className: 'custom-nav-marker',
+        html: `<div style="
+          width: 14px;
+          height: 14px;
+          border-radius: 9999px;
+          background: ${getMarkerColor(marker.type)};
+          border: 2px solid #ffffff;
+          box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.25);
+        "></div>`,
+        iconSize: [14, 14],
+        iconAnchor: [7, 7]
+      });
+      const markerLayer = L.marker([marker.lat, marker.lng], { icon }).addTo(navMarkersGroupRef.current!);
+      const order = marker.type === 'via' ? ` №${index + 1}` : '';
+      markerLayer.bindPopup(
+        `<b>${marker.name}</b><br/>Тип: ${marker.type}${order}<br/>Удаление: клик по маркеру`
+      );
+      markerLayer.on('click', () => {
+        if (window.confirm(`Удалить точку "${marker.name}"?`)) {
+          setNavigationMarkers((prev) => prev.filter((item) => item.id !== marker.id));
+        }
+      });
+    });
+  }, [navigationMarkers]);
+
+  useEffect(() => {
+    if (!routeLayerGroupRef.current) return;
+    routeLayerGroupRef.current.clearLayers();
+
+    if (!routeResult) {
+      return;
+    }
+
+    routeResult.segments.forEach((segment) => {
+      L.polyline([segment.from, segment.to], {
+        color: getSurfaceColor(segment.surface),
+        weight: 4,
+        opacity: 0.95
+      })
+        .bindPopup(
+          `<b>Тип поверхности:</b> ${segment.surface}<br/><b>Длина:</b> ${segment.distanceKm.toFixed(2)} км`
+        )
+        .addTo(routeLayerGroupRef.current!);
+    });
+
+    if (routeResult.coordinates.length > 1) {
+      const routeBounds = L.latLngBounds(routeResult.coordinates as [number, number][]);
+      mapRef.current?.fitBounds(routeBounds, { padding: [40, 40] });
+    }
+  }, [routeResult]);
 
   // Sync Shipping and Krasnoyarsk GES Layers
   useEffect(() => {
@@ -2276,6 +2770,20 @@ export default function HydroMap({
             <div className="text-[9px] font-mono text-slate-400 flex justify-between pt-1 border-t border-slate-100">
               <span>Ш: {hoverInfo.lat}°</span>
               <span>Д: {hoverInfo.lng}°</span>
+            </div>
+
+            <div className="text-[10px] pt-1 border-t border-slate-100">
+              {routeError ? (
+                <div className="text-rose-600 font-semibold">{routeError}</div>
+              ) : routeResult ? (
+                <div className="text-emerald-600 font-semibold">
+                  Водный маршрут: {routeResult.distanceKm.toFixed(2)} км
+                </div>
+              ) : (
+                <div className="text-slate-400">
+                  Клик: старт/финиш, Shift+клик: промежуточная, Ctrl+клик: узел
+                </div>
+              )}
             </div>
           </div>
         ) : (
