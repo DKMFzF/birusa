@@ -23,8 +23,7 @@ import {
   X,
   XCircle,
   HelpCircle,
-  TrendingUp,
-  Info
+  TrendingUp
 } from 'lucide-react';
 
 interface SearchSidebarProps {
@@ -67,6 +66,8 @@ export default function SearchSidebar({
   onStationSelect
 }: SearchSidebarProps) {
   const [activeTab, setActiveTab] = useState<'layers' | 'settings'>('layers');
+  const BASE_SCENARIO_LEVEL = -400;
+  const relativeWaterLevel = waterState.currentLevel - BASE_SCENARIO_LEVEL;
 
   // Toggle checklist layers
   const toggleLayer = (layerKey: keyof MapLayerConfig) => {
@@ -77,7 +78,7 @@ export default function SearchSidebar({
   };
 
   return (
-    <div className="w-full md:w-[380px] bg-white border border-slate-200/80 rounded-2xl shadow-md flex flex-col overflow-hidden max-h-[720px] transition-all">
+    <div className="w-full md:w-[360px] h-full min-h-0 bg-white border border-slate-200/80 rounded-2xl shadow-md flex flex-col overflow-hidden transition-all">
       <div className="flex border-b border-slate-100 bg-white">
         <button
           onClick={() => setActiveTab('layers')}
@@ -169,21 +170,6 @@ export default function SearchSidebar({
                 <label className="flex items-center gap-3 cursor-pointer group">
                   <input 
                     type="checkbox" 
-                    checked={layers.depth} 
-                    onChange={() => toggleLayer('depth')}
-                    className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
-                  />
-                  <div>
-                    <div className="text-xs font-bold text-slate-700 group-hover:text-blue-500">
-                      Глубина и Батиметрия (GEBCO)
-                    </div>
-                    <div className="text-[10px] text-slate-400">Градация глубин русла и водохранилища</div>
-                  </div>
-                </label>
-
-                <label className="flex items-center gap-3 cursor-pointer group">
-                  <input 
-                    type="checkbox" 
                     checked={layers.shipping} 
                     onChange={() => toggleLayer('shipping')}
                     className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
@@ -196,30 +182,9 @@ export default function SearchSidebar({
                   </div>
                 </label>
 
-                <label className="flex items-center gap-3 cursor-pointer group">
-                  <input 
-                    type="checkbox" 
-                    checked={layers.stations} 
-                    onChange={() => toggleLayer('stations')}
-                    className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
-                  />
-                  <div>
-                    <div className="text-xs font-bold text-slate-700 group-hover:text-blue-500">
-                      Посты мониторинга Росгидромета
-                    </div>
-                    <div className="text-[10px] text-slate-400">Станции непрерывного замера на Енисее</div>
-                  </div>
-                </label>
               </div>
             </div>
 
-            {/* Quick helper card */}
-            <div className="p-3 bg-blue-50/50 border border-blue-100 rounded-xl flex gap-2 text-xs">
-              <Info className="text-blue-500 shrink-0 mt-0.5" size={16} />
-              <div className="text-slate-600 text-[11px] leading-normal">
-                Карта полностью интерактивна. Вы можете перетаскивать маркеры, кликать на посты мониторинга и приближать участки Енисея в Красноярском крае.
-              </div>
-            </div>
           </div>
         )}
 
@@ -237,32 +202,46 @@ export default function SearchSidebar({
                   <Waves size={14} className="text-blue-500" /> Уровень воды на постах
                 </span>
                 <span className="font-bold font-mono text-blue-600">
-                  {waterState.currentLevel > 0 ? `+${waterState.currentLevel}` : waterState.currentLevel} см
+                  {relativeWaterLevel > 0 ? `+${relativeWaterLevel}` : relativeWaterLevel} см
                 </span>
               </div>
               <input 
                 type="range"
-                min="-100"
-                max="1000"
+                min="-900"
+                max="600"
                 value={waterState.currentLevel}
-                onChange={(e) => setWaterState(prev => ({ ...prev, currentLevel: parseInt(e.target.value) }))}
+                onChange={(e) => {
+                  const level = parseInt(e.target.value);
+                  setWaterState(prev => ({
+                    ...prev,
+                    currentLevel: level,
+                    levelsByBody: {
+                      ...prev.levelsByBody,
+                      river: level,
+                      reservoir: level,
+                      lakeBele: level,
+                      lakeShira: level,
+                      lakeTagar: level
+                    }
+                  }));
+                }}
                 className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-500"
               />
               <div className="flex justify-between text-[9px] text-slate-400 font-mono">
-                <span>-100 см (Межень)</span>
-                <span>+1000 см (Критический паводок)</span>
+                <span>-500 см</span>
+                <span>+1000 см</span>
               </div>
 
               {/* Dynamic feedback indicator for Flooding or Shallows */}
               <div className="mt-2.5 pt-2 border-t border-slate-150 text-[11px] leading-relaxed">
-                {waterState.currentLevel > 120 ? (
+                {waterState.currentLevel > BASE_SCENARIO_LEVEL ? (
                   <div className="text-blue-600 font-medium flex items-start gap-1">
                     <span className="shrink-0">🌊</span>
                     <span>
                       <strong>Зона затопления:</strong> набережные Красноярска и низменные поймы реки постепенно уходят под воду (выделено сине-оранжевым цветом).
                     </span>
                   </div>
-                ) : waterState.currentLevel < 120 ? (
+                ) : waterState.currentLevel < BASE_SCENARIO_LEVEL ? (
                   <div className="text-amber-600 font-medium flex items-start gap-1">
                     <span className="shrink-0">🏝️</span>
                     <span>

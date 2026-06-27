@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { 
   WaterLevelState, 
+  WaterLevelsByBody,
+  WaterBodyId,
   IceState, 
   WeatherData, 
   MonitoringStation, 
@@ -12,7 +14,6 @@ import {
   Minimize2, 
   Compass, 
   Layers, 
-  Info,
   Sliders,
   Activity,
   Wind,
@@ -23,6 +24,11 @@ import {
 } from 'lucide-react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import {
+  DemTileStore,
+  formatElevationKey,
+  getTilesForBounds
+} from '../utils/elevationTiles';
 
 interface HydroMapProps {
   waterState: WaterLevelState;
@@ -258,6 +264,152 @@ function interpolateCatmullRom(points: [number, number][], segmentsPerLink = 12)
 const SMOOTH_RESERVOIR_COURSE = interpolateCatmullRom(RESERVOIR_COURSE, 12);
 const SMOOTH_YENISEY_COURSE = interpolateCatmullRom(YENISEY_RIVER_COURSE, 12);
 
+const NORMAL_GAUGE_LEVEL = -400;
+const DEFAULT_LEVELS_BY_BODY: WaterLevelsByBody = {
+  river: NORMAL_GAUGE_LEVEL,
+  reservoir: NORMAL_GAUGE_LEVEL,
+  lakeBele: NORMAL_GAUGE_LEVEL,
+  lakeShira: NORMAL_GAUGE_LEVEL,
+  lakeTagar: NORMAL_GAUGE_LEVEL
+};
+
+const LAKE_BASE_SURFACE = {
+  lakeBele: 236,
+  lakeShira: 109,
+  lakeTagar: 145
+} as const;
+
+const FLOOD_INFLUENCE_LIMIT_DEGREES = 0.055;
+const RESERVOIR_INFLUENCE_LIMIT_DEGREES = 0.07;
+const LAKE_INFLUENCE_LIMIT_DEGREES = 0.045;
+const FLOOD_SURFACE_ATTENUATION_PER_DEGREE = 190;
+const MIN_DEPTH_RENDER_ZOOM = 8;
+
+const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
+  { progress: 0.0, elevation: 243.0 },
+  { progress: 0.02, elevation: 220.0 },
+  { progress: 0.05, elevation: 186.0 },
+  { progress: 0.10, elevation: 152.0 },
+  { progress: 0.18, elevation: 136.0 },
+  { progress: 0.35, elevation: 121.0 },
+  { progress: 0.60, elevation: 103.0 },
+  { progress: 1.0, elevation: 76.0 }
+];
+const YENISEY_WATER_SURFACE_OFFSET_M = -8.0;
+
+type SegmentDistanceResult = {
+  distance: number;
+  segmentIndex: number;
+  t: number;
+};
+
+type SurfaceContext = {
+  waterBodyId: WaterBodyId;
+  waterSurfaceElevation: number;
+  floodSurfaceElevation: number;
+  shorelineDistance: number;
+  riverProgress: number;
+  reservoirProgress: number;
+  riverLevelChange: number;
+  reservoirLevelChange: number;
+  rivResult: SegmentDistanceResult;
+  resResult: SegmentDistanceResult;
+};
+
+function normalizeLevelsByBody(levelsByBody?: Partial<WaterLevelsByBody>, fallbackLevel = NORMAL_GAUGE_LEVEL): WaterLevelsByBody {
+  return {
+    river: levelsByBody?.river ?? fallbackLevel,
+    reservoir: levelsByBody?.reservoir ?? fallbackLevel,
+    lakeBele: levelsByBody?.lakeBele ?? fallbackLevel,
+    lakeShira: levelsByBody?.lakeShira ?? fallbackLevel,
+    lakeTagar: levelsByBody?.lakeTagar ?? fallbackLevel
+  };
+}
+
+function getLakeLevelChange(levelsByBody: WaterLevelsByBody, bodyId: 'lakeBele' | 'lakeShira' | 'lakeTagar'): number {
+  return (levelsByBody[bodyId] - NORMAL_GAUGE_LEVEL) / 200;
+}
+
+function interpolateProfile(profile: Array<{ progress: number; elevation: number }>, progress: number): number {
+  const p = Math.max(0, Math.min(1, progress));
+  if (p <= profile[0].progress) return profile[0].elevation;
+  for (let i = 1; i < profile.length; i++) {
+    const prev = profile[i - 1];
+    const current = profile[i];
+    if (p <= current.progress) {
+      const t = (p - prev.progress) / Math.max(0.000001, current.progress - prev.progress);
+      return prev.elevation + (current.elevation - prev.elevation) * t;
+    }
+  }
+  return profile[profile.length - 1].elevation;
+}
+
+function getCalibratedRiverBaseElevation(progress: number): number {
+  return interpolateProfile(RIVER_SURFACE_PROFILE, progress);
+}
+
+function getRiverWaterSurfaceElevation(progress: number, riverLevelCm: number): number {
+  const baseRiverElevation = getCalibratedRiverBaseElevation(progress);
+  const riverLevelChange = (riverLevelCm - NORMAL_GAUGE_LEVEL) / 100;
+  return baseRiverElevation + riverLevelChange + YENISEY_WATER_SURFACE_OFFSET_M;
+}
+
+function buildCumulativeCourseLengths(points: [number, number][]): number[] {
+  const cumulative: number[] = [0];
+  for (let i = 1; i < points.length; i++) {
+    const dLat = points[i][0] - points[i - 1][0];
+    const dLng = points[i][1] - points[i - 1][1];
+    cumulative.push(cumulative[i - 1] + Math.sqrt(dLat * dLat + dLng * dLng));
+  }
+  return cumulative;
+}
+
+const YENISEY_CUMULATIVE_LENGTHS = buildCumulativeCourseLengths(SMOOTH_YENISEY_COURSE);
+const RESERVOIR_CUMULATIVE_LENGTHS = buildCumulativeCourseLengths(SMOOTH_RESERVOIR_COURSE);
+
+function getSegmentProgressFromLength(
+  segmentIndex: number,
+  t: number,
+  cumulativeLengths: number[]
+): number {
+  const maxSegmentIndex = Math.max(0, Math.min(segmentIndex, cumulativeLengths.length - 2));
+  const localT = Math.max(0, Math.min(1, t));
+  const start = cumulativeLengths[maxSegmentIndex];
+  const end = cumulativeLengths[maxSegmentIndex + 1];
+  const total = cumulativeLengths[cumulativeLengths.length - 1];
+  if (total <= 0) return 0;
+  return (start + (end - start) * localT) / total;
+}
+
+function getDistanceToNamedLake(lat: number, lng: number): { id: 'lakeBele' | 'lakeShira' | 'lakeTagar'; distance: number } | null {
+  const dLatTagar = lat - 53.59;
+  const dLngTagar = lng - 92.25;
+  const distTagar = Math.sqrt(dLatTagar * dLatTagar + dLngTagar * dLngTagar);
+  if (distTagar < 0.08) {
+    return { id: 'lakeTagar', distance: Math.max(0, distTagar - 0.012) };
+  }
+
+  const dLatShira = lat - 54.49;
+  const dLngShira = lng - 90.21;
+  const distShira = Math.sqrt(dLatShira * dLatShira + dLngShira * dLngShira);
+  if (distShira < 0.12) {
+    return { id: 'lakeShira', distance: Math.max(0, distShira - 0.02) };
+  }
+
+  const dLatB1 = lat - 54.66;
+  const dLngB1 = lng - 90.10;
+  const distB1 = Math.sqrt(dLatB1 * dLatB1 + dLngB1 * dLngB1);
+  const dLatB2 = lat - 54.63;
+  const dLngB2 = lng - 90.22;
+  const distB2 = Math.sqrt(dLatB2 * dLatB2 + dLngB2 * dLngB2);
+  const distBele = Math.min(distB1, distB2);
+  if (distBele < 0.15) {
+    return { id: 'lakeBele', distance: Math.max(0, distBele - 0.035) };
+  }
+
+  return null;
+}
+
 // Programmatic oval generator for precise high-fidelity lake polygons
 function generateOvalPolygon(center: [number, number], latRadius: number, lngRadius: number, pointsCount = 32): [number, number][] {
   const points: [number, number][] = [];
@@ -321,18 +473,21 @@ function getStaticLandElevationFast(
   lat: number,
   lng: number,
   activeReservoirSegments: [number, number, number, number, number][],
-  activeYeniseySegments: [number, number, number, number, number][]
+  activeYeniseySegments: [number, number, number, number, number][],
+  levelsByBody: WaterLevelsByBody
 ): { groundElevation: number; rivResult: any; resResult: any } {
+  const normalizedLevels = normalizeLevelsByBody(levelsByBody);
   // 1. Distance to reservoir
   let resResult = { distance: 999, segmentIndex: 0, t: 0 };
   let reservoirWidth = 0.05;
-  const reservoirWaterSurface = 243.0;
+  const reservoirLevelChange = (normalizedLevels.reservoir - NORMAL_GAUGE_LEVEL) / 150;
+  const reservoirWaterSurface = 243.0 + reservoirLevelChange;
   let resDistFromShore = 999;
 
   if (activeReservoirSegments.length > 0) {
     resResult = getClosestSegmentDistanceFast(lat, lng, activeReservoirSegments);
-    const resProgress = resResult.segmentIndex / (SMOOTH_RESERVOIR_COURSE.length - 1);
-    reservoirWidth = getInterpolatedReservoirWidth(resProgress, 120);
+    const resProgress = getSegmentProgressFromLength(resResult.segmentIndex, resResult.t, RESERVOIR_CUMULATIVE_LENGTHS);
+    reservoirWidth = getInterpolatedReservoirWidth(resProgress, normalizedLevels.reservoir);
     resDistFromShore = Math.max(0, resResult.distance - reservoirWidth);
   }
 
@@ -345,11 +500,9 @@ function getStaticLandElevationFast(
 
   if (activeYeniseySegments.length > 0) {
     rivResult = getClosestSegmentDistanceFast(lat, lng, activeYeniseySegments);
-    const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-    progress = (rivResult.segmentIndex + rivResult.t) / totalSegments;
+    progress = getSegmentProgressFromLength(rivResult.segmentIndex, rivResult.t, YENISEY_CUMULATIVE_LENGTHS);
     baseRivWidth = getInterpolatedRiverWidth(progress);
-    const baseRiverElevation = 243.0 - progress * (243.0 - 76.0);
-    riverWaterSurface = baseRiverElevation;
+    riverWaterSurface = getRiverWaterSurfaceElevation(progress, normalizedLevels.river);
     rivDistFromShore = Math.max(0, rivResult.distance - baseRivWidth);
   }
 
@@ -373,7 +526,7 @@ function getStaticLandElevationFast(
   const distT = Math.sqrt(dLatT * dLatT + dLngT * dLngT);
   if (distT < 0.08) {
     nearLake = true;
-    lakeSurface = 145;
+    lakeSurface = LAKE_BASE_SURFACE.lakeTagar + getLakeLevelChange(normalizedLevels, 'lakeTagar');
     lakeDist = Math.max(0, distT - 0.012);
   }
 
@@ -383,7 +536,7 @@ function getStaticLandElevationFast(
   const distS = Math.sqrt(dLatS * dLatS + dLngS * dLngS);
   if (distS < 0.12) {
     nearLake = true;
-    lakeSurface = 109;
+    lakeSurface = LAKE_BASE_SURFACE.lakeShira + getLakeLevelChange(normalizedLevels, 'lakeShira');
     lakeDist = Math.max(0, distS - 0.02);
   }
 
@@ -397,7 +550,7 @@ function getStaticLandElevationFast(
   const distB = Math.min(distB1, distB2);
   if (distB < 0.15) {
     nearLake = true;
-    lakeSurface = 236;
+    lakeSurface = LAKE_BASE_SURFACE.lakeBele + getLakeLevelChange(normalizedLevels, 'lakeBele');
     lakeDist = Math.max(0, distB - 0.035);
   }
 
@@ -446,7 +599,7 @@ function getStaticLandElevationFast(
   let terrainHeight = shoreElevation + smoothT * (rawTerrainWithNoise - shoreElevation);
 
   if (terrainHeight < shoreWaterSurface + 0.5) {
-    terrainHeight = shoreWaterSurface + 0.5 + minDistFromShore * 15.0;
+    terrainHeight = shoreWaterSurface + 0.5 + minDistFromShore * 1500.0;
   }
 
   return {
@@ -459,50 +612,18 @@ function getStaticLandElevationFast(
 function getWaterSurfaceElevationFast(
   lat: number,
   lng: number,
-  currentWaterLevel: number,
+  levelsByBody: WaterLevelsByBody,
   rivResult: any,
   resResult: any
 ): number {
-  let currentWaterSurface = 120;
-
-  const resLevelChange = (currentWaterLevel - 120) / 150;
-  const reservoirWaterSurface = 243.0 + resLevelChange;
-
-  const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-  const progress = rivResult.distance < 999 ? (rivResult.segmentIndex + rivResult.t) / totalSegments : 0;
-  const riverLevelChange = (currentWaterLevel - 120) / 100;
-  const baseRiverElevation = 243.0 - progress * (243.0 - 76.0);
-  const riverWaterSurface = baseRiverElevation + riverLevelChange;
-
-  if (resResult.distance < rivResult.distance && lat < 55.94) {
-    currentWaterSurface = reservoirWaterSurface;
-  } else {
-    currentWaterSurface = riverWaterSurface;
-  }
-
-  // Adjust for region-specific lakes (Bele, Shira, Tagarskoye)
-  const dLatTagar = lat - 53.59;
-  const dLngTagar = lng - 92.25;
-  const distTagar = Math.sqrt(dLatTagar * dLatTagar + dLngTagar * dLngTagar);
-  
-  const dLatShira = lat - 54.49;
-  const dLngShira = lng - 90.21;
-  const distShira = Math.sqrt(dLatShira * dLatShira + dLngShira * dLngShira);
-  
-  const dLatBele = lat - 54.64;
-  const dLngBele = lng - 90.16;
-  const distBele = Math.sqrt(dLatBele * dLatBele + dLngBele * dLngBele);
-  
-  const levelFactor = Math.max(0, (currentWaterLevel - 120) / 100);
-  if (distTagar < 0.04) {
-    currentWaterSurface = 145 + levelFactor * 0.5;
-  } else if (distShira < 0.08) {
-    currentWaterSurface = 109 + levelFactor * 0.5;
-  } else if (distBele < 0.1) {
-    currentWaterSurface = 236 + levelFactor * 0.5;
-  }
-
-  return currentWaterSurface;
+  const context = resolveSurfaceContext(
+    lat,
+    lng,
+    normalizeLevelsByBody(levelsByBody),
+    rivResult,
+    resResult
+  );
+  return context.floodSurfaceElevation;
 }
 
 // Custom tile layer for pixel-perfect morphological flooding
@@ -558,11 +679,23 @@ const WaterOverlayClass = L.TileLayer.extend({
       const imgData = ctx.getImageData(0, 0, 256, 256);
       const data = imgData.data;
       
-      const currentLevelRef = this.options.currentLevelRef;
-      const level = currentLevelRef ? currentLevelRef.current : 120;
-      
-      // Determine color for water bodies (always beautiful blue)
-      const waterColor = [37, 99, 235]; // Vivid beautiful blue
+      const levelsByBodyRef = this.options.levelsByBodyRef;
+      const levelsByBody = levelsByBodyRef ? levelsByBodyRef.current : DEFAULT_LEVELS_BY_BODY;
+      const demTileStoreRef = this.options.demTileStoreRef;
+      const demStore: DemTileStore | undefined = demTileStoreRef ? demTileStoreRef.current : undefined;
+      let demTileData = demStore ? demStore.getLoadedTile(coords.z, coords.x, coords.y) : null;
+
+      if (!demTileData && demStore) {
+        demStore.ensureTile(coords.z, coords.x, coords.y)
+          .then(() => {
+            if (this._activeTiles && this._activeTiles.has(tileKey)) {
+              this._drawTileInPlace(tileKey);
+            }
+          })
+          .catch(() => {
+            // Keep fallback rendering if DEM tile failed to load
+          });
+      }
       
       // Compute mask if not already cached
       if (!tileData.mask) {
@@ -585,51 +718,6 @@ const WaterOverlayClass = L.TileLayer.extend({
       }
       
       const mask = tileData.mask;
-      
-      // Perform morphological dilation to expand water onto adjacent land as water level rises
-      let R = 0;
-      const excessLevel = Math.max(0, level - 120);
-      if (excessLevel > 0) {
-        // At higher zoom levels, dilate by more pixels for a noticeable flood expansion.
-        const scaleFactor = Math.max(0.2, (coords.z - 4) * 0.25);
-        R = Math.min(15, Math.floor((excessLevel / 120) * scaleFactor));
-      }
-      
-      let dilatedMask = mask;
-      if (R > 0) {
-        dilatedMask = new Uint8Array(size * size);
-        for (let y = 0; y < size; y++) {
-          const yMul = y * size;
-          for (let x = 0; x < size; x++) {
-            const idx = yMul + x;
-            if (mask[idx]) {
-              dilatedMask[idx] = 1;
-              continue;
-            }
-            
-            // Fast box-radius check to dilate water pixels
-            const xMin = Math.max(0, x - R);
-            const xMax = Math.min(size - 1, x + R);
-            const yMin = Math.max(0, y - R);
-            const yMax = Math.min(size - 1, y + R);
-            
-            let found = false;
-            for (let ny = yMin; ny <= yMax; ny++) {
-              const nRow = ny * size;
-              for (let nx = xMin; nx <= xMax; nx++) {
-                if (mask[nRow + nx]) {
-                  found = true;
-                  break;
-                }
-              }
-              if (found) break;
-            }
-            if (found) {
-              dilatedMask[idx] = 1;
-            }
-          }
-        }
-      }
       
       // Get tile lat/lng bounding box to filter active course segments
       const pMin = tileToLatLng(coords.x, coords.y, coords.z);
@@ -691,33 +779,193 @@ const WaterOverlayClass = L.TileLayer.extend({
       
       const baseAlpha = 205; // 80% opacity for normal waterbodies
       const floodAlpha = 140; // 55% semi-transparent for flooded shores (revealing buildings/streets)
+
+      // Elevation-driven flood fill: water expands from OSM seeds only where water surface is above terrain.
+      const floodedMask = new Uint8Array(size * size);
+      const queue = new Int32Array(size * size);
+      let qHead = 0;
+      let qTail = 0;
+      const normalizedLevels = normalizeLevelsByBody(levelsByBody);
+      const shouldRenderDepth = coords.z >= MIN_DEPTH_RENDER_ZOOM;
+      const floodDepthCache = new Float32Array(size * size);
+      floodDepthCache.fill(Number.NaN);
+      const channelDepthCache = new Float32Array(size * size);
+      channelDepthCache.fill(Number.NaN);
+
+      const getFloodDepthForPixel = (pixelIndex: number): number => {
+        const cached = floodDepthCache[pixelIndex];
+        if (!Number.isNaN(cached)) {
+          return cached;
+        }
+
+        const px = pixelIndex % size;
+        const py = Math.floor(pixelIndex / size);
+        const lat = rowLats[py];
+        const lng = tileLngMin + px * lngStep;
+
+        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
+        const floodContext = resolveSurfaceContext(
+          lat,
+          lng,
+          normalizedLevels,
+          fastTerrain.rivResult,
+          fastTerrain.resResult
+        );
+        const waterSurface = floodContext.floodSurfaceElevation;
+        if (!Number.isFinite(waterSurface)) {
+          floodDepthCache[pixelIndex] = Number.NEGATIVE_INFINITY;
+          return floodDepthCache[pixelIndex];
+        }
+
+        let groundElevation = fastTerrain.groundElevation;
+        if (demTileData) {
+          const demElevation = demTileData[pixelIndex];
+          if (Number.isFinite(demElevation)) {
+            groundElevation = Math.round(demElevation);
+          }
+        }
+
+        floodDepthCache[pixelIndex] = waterSurface - groundElevation;
+        return floodDepthCache[pixelIndex];
+      };
+
+      const getChannelDepthForPixel = (pixelIndex: number): number => {
+        const cached = channelDepthCache[pixelIndex];
+        if (!Number.isNaN(cached)) {
+          return cached;
+        }
+
+        const px = pixelIndex % size;
+        const py = Math.floor(pixelIndex / size);
+        const lat = rowLats[py];
+        const lng = tileLngMin + px * lngStep;
+
+        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
+        const floodContext = resolveSurfaceContext(
+          lat,
+          lng,
+          normalizedLevels,
+          fastTerrain.rivResult,
+          fastTerrain.resResult
+        );
+
+        channelDepthCache[pixelIndex] = Math.max(0, getLocalChannelDepth(floodContext));
+        return channelDepthCache[pixelIndex];
+      };
+
+      const getWaterColorByDepth = (depth: number): [number, number, number] => {
+        if (!shouldRenderDepth) {
+          return [37, 99, 235];
+        }
+        const safeDepth = Math.max(0, Number.isFinite(depth) ? depth : 0);
+        // shoal: pure cyan up to 2m, then gradient to blue and dark-blue
+        const shoal: [number, number, number] = [153, 233, 255];
+        const blue: [number, number, number] = [37, 99, 235];
+        const deepBlue: [number, number, number] = [15, 43, 143];
+        if (safeDepth <= 2) {
+          return shoal;
+        }
+
+        // 2..8m: cyan -> blue
+        if (safeDepth <= 8) {
+          const t = (safeDepth - 2) / 6;
+          return [
+            Math.round(shoal[0] + (blue[0] - shoal[0]) * t),
+            Math.round(shoal[1] + (blue[1] - shoal[1]) * t),
+            Math.round(shoal[2] + (blue[2] - shoal[2]) * t)
+          ];
+        }
+
+        // >8m: blue -> deep blue
+        const t = Math.max(0, Math.min(1, (safeDepth - 8) / 12));
+        return [
+          Math.round(blue[0] + (deepBlue[0] - blue[0]) * t),
+          Math.round(blue[1] + (deepBlue[1] - blue[1]) * t),
+          Math.round(blue[2] + (deepBlue[2] - blue[2]) * t)
+        ];
+      };
+
+      const pixelFloodPass = (pixelIndex: number): boolean => {
+        const floodDepth = getFloodDepthForPixel(pixelIndex);
+        if (!Number.isFinite(floodDepth)) {
+          return false;
+        }
+        const px = pixelIndex % size;
+        const py = Math.floor(pixelIndex / size);
+        const lat = rowLats[py];
+        const lng = tileLngMin + px * lngStep;
+        const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments, levelsByBody);
+        const floodContext = resolveSurfaceContext(lat, lng, normalizedLevels, fastTerrain.rivResult, fastTerrain.resResult);
+        return floodDepth > getFloodDepthThreshold(floodContext);
+      };
+
+      for (let i = 0; i < size * size; i++) {
+        if (mask[i]) {
+          floodedMask[i] = 1;
+          queue[qTail++] = i;
+        }
+      }
+
+      while (qHead < qTail) {
+        const current = queue[qHead++];
+        const x = current % size;
+        const y = Math.floor(current / size);
+
+        if (x > 0) {
+          const left = current - 1;
+          if (!floodedMask[left] && pixelFloodPass(left)) {
+            floodedMask[left] = 1;
+            queue[qTail++] = left;
+          }
+        }
+        if (x < size - 1) {
+          const right = current + 1;
+          if (!floodedMask[right] && pixelFloodPass(right)) {
+            floodedMask[right] = 1;
+            queue[qTail++] = right;
+          }
+        }
+        if (y > 0) {
+          const up = current - size;
+          if (!floodedMask[up] && pixelFloodPass(up)) {
+            floodedMask[up] = 1;
+            queue[qTail++] = up;
+          }
+        }
+        if (y < size - 1) {
+          const down = current + size;
+          if (!floodedMask[down] && pixelFloodPass(down)) {
+            floodedMask[down] = 1;
+            queue[qTail++] = down;
+          }
+        }
+      }
       
       for (let i = 0; i < size * size; i++) {
         const idx = i * 4;
-        if (dilatedMask[i]) {
+        if (floodedMask[i]) {
+          let depthForColor: number;
           if (mask[i]) {
-            outData[idx] = waterColor[0];
-            outData[idx + 1] = waterColor[1];
-            outData[idx + 2] = waterColor[2];
+            const channelDepth = getChannelDepthForPixel(i);
+            const floodDepth = getFloodDepthForPixel(i);
+            const safeFloodDepth = Number.isFinite(floodDepth) ? Math.max(0, floodDepth) : 0;
+            // Hybrid approach: keep bathymetry as primary source, but retain part of
+            // local flood depth behavior from the previous version for visual realism.
+            depthForColor = channelDepth * 0.75 + safeFloodDepth * 0.25;
+          } else {
+            depthForColor = getFloodDepthForPixel(i);
+          }
+          const color = getWaterColorByDepth(depthForColor);
+          if (mask[i]) {
+            outData[idx] = color[0];
+            outData[idx + 1] = color[1];
+            outData[idx + 2] = color[2];
             outData[idx + 3] = baseAlpha;
           } else {
-            // Dilated candidate pixel: flood only if local water surface exceeds physical land elevation!
-            const px = i % size;
-            const py = Math.floor(i / size);
-            const lat = rowLats[py];
-            const lng = tileLngMin + px * lngStep;
-            
-            const fastTerrain = getStaticLandElevationFast(lat, lng, activeReservoirSegments, activeYeniseySegments);
-            const waterSurface = getWaterSurfaceElevationFast(lat, lng, level, fastTerrain.rivResult, fastTerrain.resResult);
-            
-            if (waterSurface > fastTerrain.groundElevation) {
-              outData[idx] = waterColor[0];
-              outData[idx + 1] = waterColor[1];
-              outData[idx + 2] = waterColor[2];
-              outData[idx + 3] = floodAlpha;
-            } else {
-              outData[idx + 3] = 0; // Not flooded, remains dry land
-            }
+            outData[idx] = color[0];
+            outData[idx + 1] = color[1];
+            outData[idx + 2] = color[2];
+            outData[idx + 3] = floodAlpha;
           }
         } else {
           outData[idx + 3] = 0; // completely transparent for dry land
@@ -926,202 +1174,321 @@ function getClosestSegmentDistance(lat: number, lng: number, course: [number, nu
   };
 }
 
+function resolveSurfaceContext(
+  lat: number,
+  lng: number,
+  levelsByBody: WaterLevelsByBody,
+  rivResultInput?: SegmentDistanceResult,
+  resResultInput?: SegmentDistanceResult
+): SurfaceContext {
+  const rivResult = rivResultInput ?? getClosestSegmentDistance(lat, lng, SMOOTH_YENISEY_COURSE);
+  const resResult = resResultInput ?? getClosestSegmentDistance(lat, lng, SMOOTH_RESERVOIR_COURSE);
+
+  const riverProgress = rivResult.distance < 999
+    ? getSegmentProgressFromLength(rivResult.segmentIndex, rivResult.t, YENISEY_CUMULATIVE_LENGTHS)
+    : 0;
+  const riverLevelChange = (levelsByBody.river - NORMAL_GAUGE_LEVEL) / 100;
+  const riverWaterSurface = getRiverWaterSurfaceElevation(riverProgress, levelsByBody.river);
+  const riverWidth = getInterpolatedRiverWidth(riverProgress) + Math.max(0, riverLevelChange) * (riverProgress < 0.12 ? 0.0018 : 0.0035);
+  const riverShoreDistance = Math.max(0, rivResult.distance - riverWidth);
+
+  const resProgress = getSegmentProgressFromLength(resResult.segmentIndex, resResult.t, RESERVOIR_CUMULATIVE_LENGTHS);
+  const reservoirLevelChange = (levelsByBody.reservoir - NORMAL_GAUGE_LEVEL) / 150;
+  const reservoirWaterSurface = 243.0 + reservoirLevelChange;
+  const reservoirWidth = getInterpolatedReservoirWidth(resProgress, levelsByBody.reservoir);
+  const reservoirShoreDistance = Math.max(0, resResult.distance - reservoirWidth);
+
+  const lake = getDistanceToNamedLake(lat, lng);
+  const lakeDistance = lake ? lake.distance : Infinity;
+
+  let waterBodyId: WaterBodyId = 'river';
+  let waterSurfaceElevation = riverWaterSurface;
+  let shorelineDistance = riverShoreDistance;
+  let influenceLimit = FLOOD_INFLUENCE_LIMIT_DEGREES;
+
+  if (lat < 55.94 && reservoirShoreDistance < shorelineDistance) {
+    shorelineDistance = reservoirShoreDistance;
+    waterBodyId = 'reservoir';
+    waterSurfaceElevation = reservoirWaterSurface;
+    influenceLimit = RESERVOIR_INFLUENCE_LIMIT_DEGREES;
+  }
+
+  if (lake && lakeDistance < shorelineDistance) {
+    waterBodyId = lake.id;
+    shorelineDistance = lakeDistance;
+    waterSurfaceElevation = LAKE_BASE_SURFACE[lake.id] + getLakeLevelChange(levelsByBody, lake.id);
+    influenceLimit = LAKE_INFLUENCE_LIMIT_DEGREES;
+  }
+
+  const attenuation = Math.max(0, shorelineDistance) * FLOOD_SURFACE_ATTENUATION_PER_DEGREE;
+  const floodSurfaceElevation = shorelineDistance > influenceLimit
+    ? Number.NEGATIVE_INFINITY
+    : waterSurfaceElevation - attenuation;
+
+  return {
+    waterBodyId,
+    waterSurfaceElevation,
+    floodSurfaceElevation,
+    shorelineDistance,
+    riverProgress,
+    reservoirProgress: resProgress,
+    riverLevelChange,
+    reservoirLevelChange,
+    rivResult,
+    resResult
+  };
+}
+
+function getLocalChannelDepth(context: SurfaceContext): number {
+  switch (context.waterBodyId) {
+    case 'reservoir':
+      return Math.max(0.5, getInterpolatedReservoirDepth(context.reservoirProgress) + context.reservoirLevelChange);
+    case 'lakeBele':
+      return 48;
+    case 'lakeShira':
+      return 22;
+    case 'lakeTagar':
+      return 3.5;
+    case 'river':
+    default:
+      return Math.max(0.5, getInterpolatedRiverDepth(context.riverProgress) + context.riverLevelChange);
+  }
+}
+
+function getFloodedBankDepthCap(context: SurfaceContext): number {
+  const channelDepth = getLocalChannelDepth(context);
+  if (context.waterBodyId === 'river') {
+    const bankEdgeDepth = Math.max(0.6, channelDepth * 0.33);
+    const riseCompensation = Math.max(0, context.riverLevelChange) * 1.4;
+    return Math.min(channelDepth * 0.9, bankEdgeDepth + riseCompensation);
+  }
+  if (context.waterBodyId === 'reservoir') {
+    return Math.max(0.6, channelDepth * 0.45);
+  }
+  return Math.max(0.3, channelDepth * 0.55);
+}
+
+function getFloodDepthThreshold(context: SurfaceContext): number {
+  switch (context.waterBodyId) {
+    case 'river': {
+      const rise = context.riverLevelChange;
+      if (rise <= 0) return 1.15;
+      return Math.max(0.25, 1.15 - rise * 0.65);
+    }
+    case 'reservoir': {
+      const rise = context.reservoirLevelChange;
+      if (rise <= 0) return 0.9;
+      return Math.max(0.2, 0.9 - rise * 0.6);
+    }
+    default:
+      return 0.35;
+  }
+}
+
+function clampDepthForBody(rawDepth: number, context: SurfaceContext, zoneType: 'river' | 'flooded_bank'): number {
+  if (!Number.isFinite(rawDepth) || rawDepth <= 0) {
+    return 0;
+  }
+
+  switch (context.waterBodyId) {
+    case 'reservoir': {
+      const minDepth = zoneType === 'river' ? 0.5 : 0;
+      const maxDepth = zoneType === 'river' ? 105 : 110;
+      return Math.max(minDepth, Math.min(maxDepth, rawDepth));
+    }
+    case 'lakeBele':
+      return Math.max(zoneType === 'river' ? 0.5 : 0, Math.min(48, rawDepth));
+    case 'lakeShira':
+      return Math.max(zoneType === 'river' ? 0.5 : 0, Math.min(22, rawDepth));
+    case 'lakeTagar':
+      return Math.max(zoneType === 'river' ? 0.3 : 0, Math.min(6, rawDepth));
+    case 'river':
+    default: {
+      const channelDepth = getLocalChannelDepth(context);
+      const maxDepth = zoneType === 'river'
+        ? Math.max(6, channelDepth + 6)
+        : Math.max(1.5, Math.min(channelDepth, getFloodedBankDepthCap(context)));
+      const minDepth = zoneType === 'river' ? 0.5 : 0;
+      return Math.max(minDepth, Math.min(maxDepth, rawDepth));
+    }
+  }
+}
+
 // Determines if point matches any water body (reservoir, river, lakes) and computes detailed GIS attributes
-function getWaterBodyAttributes(lat: number, lng: number, currentWaterLevel: number) {
-  const levelFactor = Math.max(0, (currentWaterLevel - 120) / 100);
+function getWaterBodyAttributes(lat: number, lng: number, levelsByBody: WaterLevelsByBody) {
+  const levels = normalizeLevelsByBody(levelsByBody);
+  const context = resolveSurfaceContext(lat, lng, levels);
+  const levelFactorRiver = Math.max(0, (levels.river - NORMAL_GAUGE_LEVEL) / 100);
 
-  // 1. Check Lakes (Bele, Shira, Tagarskoye) with water-expanding bounding shapes
-  // Lake Bele (West + East lobes)
-  const beleWestExpansion = 1.0 + levelFactor * 0.05;
-  const dLatBeleW = (lat - 54.66) / (0.024 * beleWestExpansion);
-  const dLngBeleW = (lng - 90.10) / (0.045 * beleWestExpansion);
+  const beleExpansion = 1.0 + Math.max(0, (levels.lakeBele - NORMAL_GAUGE_LEVEL) / 100) * 0.05;
+  const dLatBeleW = (lat - 54.66) / (0.024 * beleExpansion);
+  const dLngBeleW = (lng - 90.10) / (0.045 * beleExpansion);
   const distBeleWSq = dLatBeleW * dLatBeleW + dLngBeleW * dLngBeleW;
-
-  const dLatBeleE = (lat - 54.63) / (0.022 * beleWestExpansion);
-  const dLngBeleE = (lng - 90.22) / (0.055 * beleWestExpansion);
+  const dLatBeleE = (lat - 54.63) / (0.022 * beleExpansion);
+  const dLngBeleE = (lng - 90.22) / (0.055 * beleExpansion);
   const distBeleESq = dLatBeleE * dLatBeleE + dLngBeleE * dLngBeleE;
 
   if (distBeleWSq <= 1.0 || distBeleESq <= 1.0) {
-    const baseSurf = 236; // meters above sea level
-    const maxDepth = 48;
     const ratio = distBeleWSq <= 1.0 ? 1.0 - Math.sqrt(distBeleWSq) : 1.0 - Math.sqrt(distBeleESq);
-    const depth = ratio * maxDepth + levelFactor * 0.5;
+    const rawDepth = ratio * 48 + getLakeLevelChange(levels, 'lakeBele');
+    const depth = clampDepthForBody(rawDepth, { ...context, waterBodyId: 'lakeBele' }, 'river');
     return {
       isWater: true,
       zoneType: 'river' as const,
       zoneName: distBeleWSq <= 1.0 ? 'Озеро Белё (Западный плес)' : 'Озеро Белё (Восточный плес)',
-      waterSurfaceElevation: baseSurf + levelFactor * 0.5,
-      depth: Math.max(0.5, depth),
-      elevation: baseSurf - depth
+      waterSurfaceElevation: LAKE_BASE_SURFACE.lakeBele + getLakeLevelChange(levels, 'lakeBele'),
+      depth,
+      elevation: LAKE_BASE_SURFACE.lakeBele + getLakeLevelChange(levels, 'lakeBele') - depth
     };
   }
 
-  // Lake Shira
-  const shiraExpansion = 1.0 + levelFactor * 0.05;
+  const shiraExpansion = 1.0 + Math.max(0, (levels.lakeShira - NORMAL_GAUGE_LEVEL) / 100) * 0.05;
   const dLatShira = (lat - 54.49) / (0.026 * shiraExpansion);
   const dLngShira = (lng - 90.21) / (0.048 * shiraExpansion);
   const distShiraSq = dLatShira * dLatShira + dLngShira * dLngShira;
   if (distShiraSq <= 1.0) {
-    const baseSurf = 109; // meters
-    const maxDepth = 22;
     const ratio = 1.0 - Math.sqrt(distShiraSq);
-    const depth = ratio * maxDepth + levelFactor * 0.5;
+    const rawDepth = ratio * 22 + getLakeLevelChange(levels, 'lakeShira');
+    const depth = clampDepthForBody(rawDepth, { ...context, waterBodyId: 'lakeShira' }, 'river');
     return {
       isWater: true,
       zoneType: 'river' as const,
       zoneName: 'Озеро Шира (Курортная зона)',
-      waterSurfaceElevation: baseSurf + levelFactor * 0.5,
-      depth: Math.max(0.5, depth),
-      elevation: baseSurf - depth
+      waterSurfaceElevation: LAKE_BASE_SURFACE.lakeShira + getLakeLevelChange(levels, 'lakeShira'),
+      depth,
+      elevation: LAKE_BASE_SURFACE.lakeShira + getLakeLevelChange(levels, 'lakeShira') - depth
     };
   }
 
-  // Lake Tagarskoye
-  const tagarExpansion = 1.0 + levelFactor * 0.05;
+  const tagarExpansion = 1.0 + Math.max(0, (levels.lakeTagar - NORMAL_GAUGE_LEVEL) / 100) * 0.05;
   const dLatTagar = (lat - 53.59) / (0.008 * tagarExpansion);
   const dLngTagar = (lng - 92.25) / (0.015 * tagarExpansion);
   const distTagarSq = dLatTagar * dLatTagar + dLngTagar * dLngTagar;
   if (distTagarSq <= 1.0) {
-    const baseSurf = 145;
-    const maxDepth = 3.5;
     const ratio = 1.0 - Math.sqrt(distTagarSq);
-    const depth = ratio * maxDepth + levelFactor * 0.5;
+    const rawDepth = ratio * 3.5 + getLakeLevelChange(levels, 'lakeTagar');
+    const depth = clampDepthForBody(rawDepth, { ...context, waterBodyId: 'lakeTagar' }, 'river');
     return {
       isWater: true,
       zoneType: 'river' as const,
       zoneName: 'Озеро Тагарское (Лечебное)',
-      waterSurfaceElevation: baseSurf + levelFactor * 0.5,
-      depth: Math.max(0.3, depth),
-      elevation: baseSurf - depth
+      waterSurfaceElevation: LAKE_BASE_SURFACE.lakeTagar + getLakeLevelChange(levels, 'lakeTagar'),
+      depth,
+      elevation: LAKE_BASE_SURFACE.lakeTagar + getLakeLevelChange(levels, 'lakeTagar') - depth
     };
   }
 
-  // 2. Check Krasnoyarsk Reservoir (using the high-fidelity SMOOTHED course)
-  const resResult = getClosestSegmentDistance(lat, lng, SMOOTH_RESERVOIR_COURSE);
-  const resProgress = resResult.segmentIndex / (SMOOTH_RESERVOIR_COURSE.length - 1);
-  const reservoirWidth = getInterpolatedReservoirWidth(resProgress, currentWaterLevel);
-
-  const resLevelChange = (currentWaterLevel - 120) / 150; // lower amplitude in reservoir
-  const reservoirWaterSurface = 243.0 + resLevelChange;
-
-  if (resResult.distance < reservoirWidth) {
-    const ratio = (reservoirWidth - resResult.distance) / reservoirWidth; // 1 at center, 0 at edge
+  const resResult = context.resResult;
+  const resProgress = context.reservoirProgress;
+  const reservoirWidth = getInterpolatedReservoirWidth(resProgress, levels.reservoir);
+  if (resResult.distance < reservoirWidth && context.waterBodyId === 'reservoir') {
+    const ratio = (reservoirWidth - resResult.distance) / Math.max(reservoirWidth, 0.000001);
     const maxDepth = getInterpolatedReservoirDepth(resProgress);
-    const depth = Math.max(0.5, ratio * maxDepth + resLevelChange);
-    
+    const rawDepth = ratio * maxDepth + (levels.reservoir - NORMAL_GAUGE_LEVEL) / 150;
+    const depth = clampDepthForBody(rawDepth, context, 'river');
     return {
       isWater: true,
       zoneType: 'river' as const,
       zoneName: 'Красноярское водохранилище (Красноярское море)',
-      waterSurfaceElevation: reservoirWaterSurface,
-      depth: depth,
-      elevation: reservoirWaterSurface - depth
+      waterSurfaceElevation: context.waterSurfaceElevation,
+      depth,
+      elevation: context.waterSurfaceElevation - depth
     };
   }
 
-  // 3. Check Yenisey River Course (using the high-fidelity SMOOTHED course)
-  const rivResult = getClosestSegmentDistance(lat, lng, SMOOTH_YENISEY_COURSE);
-  const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-  const progress = (rivResult.segmentIndex + rivResult.t) / totalSegments;
-  
+  const rivResult = context.rivResult;
+  const progress = context.riverProgress;
   const baseRivWidth = getInterpolatedRiverWidth(progress);
-  const riverLevelChange = (currentWaterLevel - 120) / 100; // in meters
-  // expand riverbed slightly on rising level
+  const riverLevelChange = (levels.river - NORMAL_GAUGE_LEVEL) / 100;
   const currentRivWidth = baseRivWidth + Math.max(0, riverLevelChange) * (progress < 0.12 ? 0.0018 : 0.0035);
 
-  const baseRiverElevation = 243.0 - progress * (243.0 - 76.0);
-  const waterSurfaceElevation = baseRiverElevation + riverLevelChange;
-
-  if (rivResult.distance < currentRivWidth) {
-    const ratio = (currentRivWidth - rivResult.distance) / currentRivWidth;
-    const shapeProfile = Math.pow(ratio, 0.35); // flat-bottomed trough (U-shaped riverbed)
+  if (rivResult.distance < currentRivWidth && context.waterBodyId === 'river') {
+    const ratio = (currentRivWidth - rivResult.distance) / Math.max(currentRivWidth, 0.000001);
+    const shapeProfile = Math.pow(ratio, 0.35);
     const maxRivDepth = getInterpolatedRiverDepth(progress);
-    
-    let depth = shapeProfile * maxRivDepth + riverLevelChange;
-    depth = Math.max(0.3, depth);
+    let depth = clampDepthForBody(shapeProfile * maxRivDepth + riverLevelChange, context, 'river');
 
-    // Check for real shoals
     let isOnShoal = false;
     let activeShoalName = '';
     const shoals = [
-      { name: 'Ладейская мель', coords: [56.041, 92.975], limit: 120 },
-      { name: 'Посадская отмель', coords: [56.005, 92.852], limit: 100 },
-      { name: 'Казачинский порог', coords: [57.485, 93.006], limit: 150 },
-      { name: 'Прутовский перекат', coords: [58.619, 92.170], limit: 120 },
-      { name: 'Барабановский перекат', coords: [56.324, 93.642], limit: 110 },
-      { name: 'Коркинский перекат', coords: [56.122, 93.312], limit: 100 }
+      { name: 'Ладейская мель', coords: [56.041, 92.975] },
+      { name: 'Посадская отмель', coords: [56.005, 92.852] },
+      { name: 'Казачинский порог', coords: [57.485, 93.006] },
+      { name: 'Прутовский перекат', coords: [58.619, 92.170] },
+      { name: 'Барабановский перекат', coords: [56.324, 93.642] },
+      { name: 'Коркинский перекат', coords: [56.122, 93.312] }
     ];
 
     for (const s of shoals) {
       const dLat = lat - s.coords[0];
       const dLng = lng - s.coords[1];
-      const d = Math.sqrt(dLat * dLat + dLng * dLng);
-      if (d < 0.015) {
+      if (Math.sqrt(dLat * dLat + dLng * dLng) < 0.015) {
         isOnShoal = true;
         activeShoalName = s.name;
         break;
       }
     }
 
-    if (isOnShoal && currentWaterLevel < 120) {
-      depth = Math.max(0.0, depth - 4.0);
+    if (isOnShoal && levels.river < NORMAL_GAUGE_LEVEL) {
+      depth = Math.max(0, depth - 4.0);
       if (depth <= 0) {
         return {
           isWater: true,
           zoneType: 'shoal' as const,
           zoneName: `Обнажившаяся коса (${activeShoalName})`,
-          waterSurfaceElevation: waterSurfaceElevation,
+          waterSurfaceElevation: context.waterSurfaceElevation,
           depth: 0,
-          elevation: waterSurfaceElevation
-        };
-      } else {
-        return {
-          isWater: true,
-          zoneType: 'shoal' as const,
-          zoneName: `Опасное мелководье (${activeShoalName})`,
-          waterSurfaceElevation: waterSurfaceElevation,
-          depth: depth,
-          elevation: waterSurfaceElevation - depth
+          elevation: context.waterSurfaceElevation
         };
       }
+      return {
+        isWater: true,
+        zoneType: 'shoal' as const,
+        zoneName: `Опасное мелководье (${activeShoalName})`,
+        waterSurfaceElevation: context.waterSurfaceElevation,
+        depth,
+        elevation: context.waterSurfaceElevation - depth
+      };
     }
 
     return {
       isWater: true,
       zoneType: 'river' as const,
       zoneName: getRiverSegmentName(progress),
-      waterSurfaceElevation: waterSurfaceElevation,
-      depth: depth,
-      elevation: waterSurfaceElevation - depth
+      waterSurfaceElevation: context.waterSurfaceElevation,
+      depth,
+      elevation: context.waterSurfaceElevation - depth
     };
   }
 
-  // 4. Check Floodplain
-  const floodplainWidth = currentRivWidth * 3.2;
-  if (rivResult.distance < floodplainWidth) {
-    const ratio = (rivResult.distance - currentRivWidth) / (floodplainWidth - currentRivWidth);
-    const landElevation = baseRiverElevation + 0.3 + ratio * 4.8;
+  const floodplainWidth = currentRivWidth * (3.0 + levelFactorRiver * 0.15);
+  if (rivResult.distance < floodplainWidth && context.waterBodyId === 'river') {
+    const ratio = (rivResult.distance - currentRivWidth) / Math.max(floodplainWidth - currentRivWidth, 0.000001);
+    const baseRiverElevation = getCalibratedRiverBaseElevation(progress);
+    const landElevation = baseRiverElevation + 0.6 + ratio * 5.2 + riverLevelChange * 0.2;
+    const rawDepth = context.floodSurfaceElevation - landElevation;
 
-    if (waterSurfaceElevation > landElevation) {
-      const depth = waterSurfaceElevation - landElevation;
+    if (rawDepth > getFloodDepthThreshold(context)) {
+      const monotonicCap = Math.max(0.3, getFloodedBankDepthCap(context));
+      const depth = Math.min(clampDepthForBody(rawDepth, context, 'flooded_bank'), monotonicCap);
       return {
         isWater: true,
         zoneType: 'flooded_bank' as const,
         zoneName: 'Затопленное побережье (Пойма)',
-        waterSurfaceElevation: waterSurfaceElevation,
-        depth: depth,
-        elevation: landElevation
-      };
-    } else {
-      return {
-        isWater: false,
-        zoneType: 'floodplain' as const,
-        zoneName: 'Речная пойма (Низменность)',
-        waterSurfaceElevation: 0,
-        depth: 0,
+        waterSurfaceElevation: context.waterSurfaceElevation,
+        depth,
         elevation: landElevation
       };
     }
+
+    return {
+      isWater: false,
+      zoneType: 'floodplain' as const,
+      zoneName: 'Речная пойма (Низменность)',
+      waterSurfaceElevation: 0,
+      depth: 0,
+      elevation: landElevation
+    };
   }
 
   return null;
@@ -1129,21 +1496,20 @@ function getWaterBodyAttributes(lat: number, lng: number, currentWaterLevel: num
 
 // Elevation and depth calculation model for each coordinate
 // Static physical land elevation ONLY (as if there is no riverbed)
-function getStaticLandElevation(lat: number, lng: number): number {
+function getStaticLandElevation(lat: number, lng: number, levelsByBody: WaterLevelsByBody): number {
+  const normalizedLevels = normalizeLevelsByBody(levelsByBody);
   // 1. Distance to the reservoir at level 120
   const resResult = getClosestSegmentDistance(lat, lng, SMOOTH_RESERVOIR_COURSE);
-  const resProgress = resResult.segmentIndex / (SMOOTH_RESERVOIR_COURSE.length - 1);
-  const reservoirWidth = getInterpolatedReservoirWidth(resProgress, 120);
-  const reservoirWaterSurface = 243.0; // level change is 0 at 120
+  const resProgress = getSegmentProgressFromLength(resResult.segmentIndex, resResult.t, RESERVOIR_CUMULATIVE_LENGTHS);
+  const reservoirWidth = getInterpolatedReservoirWidth(resProgress, normalizedLevels.reservoir);
+  const reservoirWaterSurface = 243.0 + (normalizedLevels.reservoir - NORMAL_GAUGE_LEVEL) / 150;
   const resDistFromShore = Math.max(0, resResult.distance - reservoirWidth);
 
   // 2. Distance to the river at level 120
   const rivResult = getClosestSegmentDistance(lat, lng, SMOOTH_YENISEY_COURSE);
-  const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-  const progress = (rivResult.segmentIndex + rivResult.t) / totalSegments;
+  const progress = getSegmentProgressFromLength(rivResult.segmentIndex, rivResult.t, YENISEY_CUMULATIVE_LENGTHS);
   const baseRivWidth = getInterpolatedRiverWidth(progress);
-  const baseRiverElevation = 243.0 - progress * (243.0 - 76.0);
-  const riverWaterSurface = baseRiverElevation; // level change is 0 at 120
+  const riverWaterSurface = getRiverWaterSurfaceElevation(progress, normalizedLevels.river);
   const rivDistFromShore = Math.max(0, rivResult.distance - baseRivWidth);
 
   // Determine closest main water body (river vs reservoir) at base level
@@ -1166,7 +1532,7 @@ function getStaticLandElevation(lat: number, lng: number): number {
   const distT = Math.sqrt(dLatT * dLatT + dLngT * dLngT);
   if (distT < 0.08) {
     nearLake = true;
-    lakeSurface = 145;
+    lakeSurface = LAKE_BASE_SURFACE.lakeTagar + getLakeLevelChange(normalizedLevels, 'lakeTagar');
     lakeDist = Math.max(0, distT - 0.012);
   }
 
@@ -1176,7 +1542,7 @@ function getStaticLandElevation(lat: number, lng: number): number {
   const distS = Math.sqrt(dLatS * dLatS + dLngS * dLngS);
   if (distS < 0.12) {
     nearLake = true;
-    lakeSurface = 109;
+    lakeSurface = LAKE_BASE_SURFACE.lakeShira + getLakeLevelChange(normalizedLevels, 'lakeShira');
     lakeDist = Math.max(0, distS - 0.02);
   }
 
@@ -1190,7 +1556,7 @@ function getStaticLandElevation(lat: number, lng: number): number {
   const distB = Math.min(distB1, distB2);
   if (distB < 0.15) {
     nearLake = true;
-    lakeSurface = 236;
+    lakeSurface = LAKE_BASE_SURFACE.lakeBele + getLakeLevelChange(normalizedLevels, 'lakeBele');
     lakeDist = Math.max(0, distB - 0.035);
   }
 
@@ -1250,7 +1616,7 @@ function getStaticLandElevation(lat: number, lng: number): number {
 
   // Guarantee land elevation never drops below the adjacent water surface level
   if (terrainHeight < shoreWaterSurface + 0.5) {
-    terrainHeight = shoreWaterSurface + 0.5 + minDistFromShore * 15.0;
+    terrainHeight = shoreWaterSurface + 0.5 + minDistFromShore * 1500.0;
   }
 
   return Math.round(terrainHeight);
@@ -1259,11 +1625,12 @@ function getStaticLandElevation(lat: number, lng: number): number {
 function calculateGeoProfile(
   lat: number,
   lng: number,
-  currentWaterLevel: number,
+  levelsByBody: WaterLevelsByBody,
   zoom: number,
   tileCanvasCache: Map<string, HTMLCanvasElement>,
   getRealElevation?: (lat: number, lng: number) => number | null
 ) {
+  const normalizedLevels = normalizeLevelsByBody(levelsByBody);
   // Convert coordinate to tile coordinate to check if pixel is water
   // We MUST round zoom to the nearest integer to align perfectly with cached Leaflet tiles!
   const intZoom = Math.round(zoom);
@@ -1302,105 +1669,54 @@ function calculateGeoProfile(
     }
   }
 
-  // Find dynamic local water body surface elevation
-  let currentWaterSurface = 140; // Default fallback
-
-  // Check if closer to reservoir or river
-  const resResult = getClosestSegmentDistance(lat, lng, SMOOTH_RESERVOIR_COURSE);
-  const rivResult = getClosestSegmentDistance(lat, lng, SMOOTH_YENISEY_COURSE);
-
-  if (lat < 55.94 && resResult.distance < rivResult.distance) {
-    const resLevelChange = (currentWaterLevel - 120) / 150;
-    currentWaterSurface = 243.0 + resLevelChange;
-  } else {
-    const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-    const progress = (rivResult.segmentIndex + rivResult.t) / totalSegments;
-    const baseRiverElevation = 243.0 - progress * (243.0 - 76.0);
-    const riverLevelChange = (currentWaterLevel - 120) / 100;
-    currentWaterSurface = baseRiverElevation + riverLevelChange;
-  }
-
-  // Check for lakes
-  const levelFactor = Math.max(0, (currentWaterLevel - 120) / 100);
-  const dLatB1 = lat - 54.66;
-  const dLngB1 = lng - 90.10;
-  const distB1 = Math.sqrt(dLatB1 * dLatB1 + dLngB1 * dLngB1);
-  const dLatB2 = lat - 54.63;
-  const dLngB2 = lng - 90.22;
-  const distB2 = Math.sqrt(dLatB2 * dLatB2 + dLngB2 * dLngB2);
-  const distB = Math.min(distB1, distB2);
-  if (distB < 0.15) {
-    currentWaterSurface = 236 + levelFactor * 0.5;
-  }
-  const dLatS = lat - 54.49;
-  const dLngS = lng - 90.21;
-  const distS = Math.sqrt(dLatS * dLatS + dLngS * dLngS);
-  if (distS < 0.12) {
-    currentWaterSurface = 109 + levelFactor * 0.5;
-  }
-  const dLatT = lat - 53.59;
-  const dLngT = lng - 92.25;
-  const distT = Math.sqrt(dLatT * dLatT + dLngT * dLngT);
-  if (distT < 0.08) {
-    currentWaterSurface = 145 + levelFactor * 0.5;
-  }
+  const context = resolveSurfaceContext(lat, lng, normalizedLevels);
+  const currentWaterSurface = context.waterSurfaceElevation;
+  const floodComparableSurface = context.floodSurfaceElevation;
+  const rivResult = context.rivResult;
 
   // Get real or base terrain elevation
   const realElev = getRealElevation ? getRealElevation(lat, lng) : null;
-  let groundElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng);
+  let groundElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng, normalizedLevels);
   let depth = 0;
   let zoneType: 'river' | 'flooded_bank' | 'shoal' | 'floodplain' | 'land' = 'land';
   let zoneName = '';
 
-  const baseWaterAttr = getWaterBodyAttributes(lat, lng, currentWaterLevel);
+  const baseWaterAttr = getWaterBodyAttributes(lat, lng, normalizedLevels);
 
   if (isWaterPixel) {
     if (isBaseWaterPixel) {
       // Natural OSM water body (riverbed!). This is the blue part drawn from the blue map.
-      if (realElev !== null) {
-        // We have the REAL terrain elevation!
-        groundElevation = realElev;
-        // Determine depth as the difference between water surface and terrain bottom
-        const calculatedDepth = currentWaterSurface - groundElevation;
-        // Ensure depth is realistic for Yenisey river / Reservoir
-        if (lat < 55.94 && resResult.distance < rivResult.distance) {
-          // Reservoir: can be deep, up to 105m near the dam
-          depth = Number(Math.max(2.0, Math.min(105.0, calculatedDepth)).toFixed(1));
-        } else {
-          // Yenisey river: usually 2.0 to 12.0m depth
-          depth = Number(Math.max(1.5, Math.min(25.0, calculatedDepth)).toFixed(1));
-        }
-        // If ground elevation is higher than water surface, adjust ground elevation to be below water surface
-        if (groundElevation >= currentWaterSurface) {
-          groundElevation = Math.round(currentWaterSurface - depth);
-        }
-        zoneType = (baseWaterAttr && baseWaterAttr.zoneType === 'shoal') ? 'shoal' : 'river';
-        zoneName = baseWaterAttr ? baseWaterAttr.zoneName : getRiverSegmentName((rivResult.segmentIndex + rivResult.t) / (SMOOTH_YENISEY_COURSE.length - 1));
-      } else {
-        // Fallback when real-world elevation is loading or unavailable
-        if (baseWaterAttr && baseWaterAttr.isWater && (baseWaterAttr.zoneType === 'river' || baseWaterAttr.zoneType === 'shoal')) {
-          depth = Number(baseWaterAttr.depth.toFixed(1));
-          groundElevation = Math.round(currentWaterSurface - depth);
-          zoneType = baseWaterAttr.zoneType;
-          zoneName = baseWaterAttr.zoneName;
-        } else {
-          const totalSegments = SMOOTH_YENISEY_COURSE.length - 1;
-          const progress = (rivResult.segmentIndex + rivResult.t) / totalSegments;
-          const maxRivDepth = getInterpolatedRiverDepth(progress);
-
-          depth = Number(maxRivDepth.toFixed(1));
-          groundElevation = Math.round(currentWaterSurface - depth);
-          zoneType = 'river';
-          zoneName = getRiverSegmentName(progress);
-        }
+      let modeledDepth = getLocalChannelDepth(context);
+      if (baseWaterAttr && baseWaterAttr.isWater && (baseWaterAttr.zoneType === 'river' || baseWaterAttr.zoneType === 'shoal')) {
+        modeledDepth = baseWaterAttr.depth;
       }
+      modeledDepth = clampDepthForBody(modeledDepth, context, 'river');
+
+      // Batymetry is authoritative in the channel; DEM only constrains impossible bed-above-surface cases.
+      let modeledBedElevation = currentWaterSurface - modeledDepth;
+      if (realElev !== null) {
+        modeledBedElevation = Math.min(modeledBedElevation, realElev - 0.2);
+      }
+
+      groundElevation = Math.round(modeledBedElevation);
+      depth = Number(clampDepthForBody(currentWaterSurface - groundElevation, context, 'river').toFixed(1));
+      zoneType = (baseWaterAttr && baseWaterAttr.zoneType === 'shoal') ? 'shoal' : 'river';
+      zoneName = baseWaterAttr ? baseWaterAttr.zoneName : getRiverSegmentName(context.riverProgress);
     } else {
       // Flooded land! (dilated water pixel)
       // Only considered flooded if water surface is physically higher than ground elevation!
-      if (currentWaterSurface > groundElevation) {
-        depth = Number((currentWaterSurface - groundElevation).toFixed(1));
-        zoneType = 'flooded_bank';
-        zoneName = 'Затопленная суша (Пойма)';
+      if (Number.isFinite(floodComparableSurface) && floodComparableSurface > groundElevation) {
+        const boundedDepth = clampDepthForBody(floodComparableSurface - groundElevation, context, 'flooded_bank');
+        const monotonicCap = Math.max(0.3, getFloodedBankDepthCap(context));
+        if (boundedDepth <= getFloodDepthThreshold(context)) {
+          depth = 0;
+          zoneType = 'land';
+          zoneName = groundElevation > 400 ? 'Горный хребет (Саяны)' : groundElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)';
+        } else {
+          depth = Number(Math.min(boundedDepth, monotonicCap).toFixed(1));
+          zoneType = 'flooded_bank';
+          zoneName = 'Затопленная суша (Пойма)';
+        }
       } else {
         // Otherwise, it is dry land even if within the dilated pixel radius
         depth = 0;
@@ -1413,6 +1729,14 @@ function calculateGeoProfile(
     depth = 0;
     zoneType = 'land';
     zoneName = groundElevation > 400 ? 'Горный хребет (Саяны)' : groundElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)';
+  }
+
+  // Any water shallower than or equal to 2m is treated as shoal.
+  if (depth > 0 && depth <= 2 && zoneType !== 'land') {
+    zoneType = 'shoal';
+    if (!zoneName.includes('Мель')) {
+      zoneName = 'Мель (мелководье до 2 м)';
+    }
   }
 
   return {
@@ -1457,19 +1781,31 @@ export default function HydroMap({
   } | null>(null);
 
   const [zoom, setZoom] = useState<number>(5);
+  const relativeWaterLevel = waterState.currentLevel - NORMAL_GAUGE_LEVEL;
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
   const elevationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const hoveredLatLngRef = useRef<{ lat: number; lng: number } | null>(null);
+  const demTileStoreRef = useRef<DemTileStore>(new DemTileStore());
+  const currentZoomRef = useRef(zoom);
+
+  useEffect(() => {
+    currentZoomRef.current = zoom;
+  }, [zoom]);
 
   const getRealElevationValue = useCallback((lat: number, lng: number): number | null => {
-    const key = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const key = formatElevationKey(lat, lng);
     if (fetchedElevations[key] !== undefined) {
       return fetchedElevations[key];
     }
     if (elevationCacheRef.current.has(key)) {
       return elevationCacheRef.current.get(key)!;
+    }
+    const demValue = demTileStoreRef.current.sampleLoaded(lat, lng, currentZoomRef.current);
+    if (demValue !== null) {
+      elevationCacheRef.current.set(key, demValue);
+      return demValue;
     }
     return null;
   }, [fetchedElevations]);
@@ -1480,20 +1816,16 @@ export default function HydroMap({
     }
     
     elevationTimeoutRef.current = setTimeout(async () => {
-      const latKey = Number(lat.toFixed(4));
-      const lngKey = Number(lng.toFixed(4));
-      const key = `${latKey},${lngKey}`;
+      const key = formatElevationKey(lat, lng);
       
       if (elevationCacheRef.current.has(key)) {
         return;
       }
 
       try {
-        const response = await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${latKey}&longitude=${lngKey}`);
-        if (!response.ok) return;
-        const data = await response.json();
-        if (data && data.elevation && data.elevation.length > 0) {
-          const val = Math.round(data.elevation[0]);
+        const demValue = await demTileStoreRef.current.sample(lat, lng, currentZoomRef.current);
+        if (demValue !== null) {
+          const val = Math.round(demValue);
           elevationCacheRef.current.set(key, val);
           setFetchedElevations(prev => ({
             ...prev,
@@ -1501,7 +1833,7 @@ export default function HydroMap({
           }));
         }
       } catch (err) {
-        console.error("Error fetching elevation from Open-Meteo API:", err);
+        console.error('Error loading DEM elevation:', err);
       }
     }, 150);
   }, []);
@@ -1514,15 +1846,10 @@ export default function HydroMap({
     };
   }, []);
 
-  const currentLevelRef = useRef(waterState.currentLevel);
+  const levelsByBodyRef = useRef(normalizeLevelsByBody(waterState.levelsByBody, waterState.currentLevel));
   useEffect(() => {
-    currentLevelRef.current = waterState.currentLevel;
-  }, [waterState.currentLevel]);
-
-  const currentZoomRef = useRef(zoom);
-  useEffect(() => {
-    currentZoomRef.current = zoom;
-  }, [zoom]);
+    levelsByBodyRef.current = normalizeLevelsByBody(waterState.levelsByBody, waterState.currentLevel);
+  }, [waterState.levelsByBody, waterState.currentLevel]);
 
   const layersRef = useRef(layers);
   useEffect(() => {
@@ -1531,6 +1858,25 @@ export default function HydroMap({
 
   const tileCanvasCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const waterOverlayRef = useRef<L.TileLayer | null>(null);
+  const prefetchVisibleDemTiles = useCallback(async (forceRedraw = false) => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const bounds = map.getBounds();
+    const tiles = getTilesForBounds({
+      north: bounds.getNorth(),
+      south: bounds.getSouth(),
+      east: bounds.getEast(),
+      west: bounds.getWest()
+    }, map.getZoom(), 120);
+
+    if (!tiles.length) return;
+    await demTileStoreRef.current.prefetchTiles(tiles);
+
+    if (forceRedraw && waterOverlayRef.current) {
+      (waterOverlayRef.current as any).redrawInPlace();
+    }
+  }, []);
 
   const fetchElevationOnHoverRef = useRef(fetchElevationOnHover);
   useEffect(() => {
@@ -1548,27 +1894,16 @@ export default function HydroMap({
     const { lat, lng } = hoveredLatLngRef.current;
     
     const realElev = getRealElevationValue(lat, lng);
-    if (realElev === null) {
-      setHoverInfo({
-        lat: Number(lat.toFixed(4)),
-        lng: Number(lng.toFixed(4)),
-        elevation: 0,
-        depth: 0,
-        zoneType: 'land',
-        zoneName: 'Загрузка данных высоты...',
-        isLoading: true
-      });
-      return;
-    }
 
     if (!layers.water) {
+      const fallbackElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng, waterState.levelsByBody);
       setHoverInfo({
         lat: Number(lat.toFixed(4)),
         lng: Number(lng.toFixed(4)),
-        elevation: realElev,
+        elevation: fallbackElevation,
         depth: 0,
         zoneType: 'land',
-        zoneName: realElev > 400 ? 'Горный хребет (Саяны)' : realElev > 250 ? 'Возвышенность' : 'Низменность (Суша)',
+        zoneName: fallbackElevation > 400 ? 'Горный хребет (Саяны)' : fallbackElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)',
         isLoading: false
       });
       return;
@@ -1577,7 +1912,7 @@ export default function HydroMap({
     const profile = calculateGeoProfile(
       lat,
       lng,
-      waterState.currentLevel,
+      waterState.levelsByBody,
       zoom,
       tileCanvasCacheRef.current,
       getRealElevationValue
@@ -1586,7 +1921,7 @@ export default function HydroMap({
       ...profile,
       isLoading: false
     });
-  }, [fetchedElevations, waterState.currentLevel, zoom, layers.water, getRealElevationValue]);
+  }, [fetchedElevations, waterState.levelsByBody, zoom, layers.water, getRealElevationValue]);
 
   // Initialize Map
   useEffect(() => {
@@ -1604,6 +1939,76 @@ export default function HydroMap({
 
     mapRef.current = map;
 
+    // Vertical scale line with distance label on the right.
+    const scaleHeightPx = 72;
+    let scaleLabelEl: HTMLDivElement | null = null;
+    const verticalScaleControl = new L.Control({ position: 'topleft' });
+    (verticalScaleControl as any).onAdd = () => {
+      const container = L.DomUtil.create('div');
+      container.style.background = 'transparent';
+      container.style.border = 'none';
+      container.style.borderRadius = '0';
+      container.style.padding = '0';
+      container.style.display = 'flex';
+      container.style.alignItems = 'center';
+      container.style.gap = '8px';
+      container.style.boxShadow = 'none';
+      container.style.pointerEvents = 'none';
+
+      const line = document.createElement('div');
+      line.style.width = '2px';
+      line.style.height = `${scaleHeightPx}px`;
+      line.style.background = '#64748b';
+      line.style.borderRadius = '999px';
+      container.appendChild(line);
+
+      scaleLabelEl = document.createElement('div');
+      scaleLabelEl.style.fontSize = '11px';
+      scaleLabelEl.style.fontWeight = '700';
+      scaleLabelEl.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+      scaleLabelEl.style.color = '#64748b';
+      scaleLabelEl.style.textShadow = 'none';
+      scaleLabelEl.textContent = '—';
+      container.appendChild(scaleLabelEl);
+
+      return container;
+    };
+    verticalScaleControl.addTo(map);
+
+    const formatScaleDistance = (meters: number): string => {
+      if (meters >= 10000) return `${Math.round(meters / 1000)} км`;
+      if (meters >= 1000) return `${(meters / 1000).toFixed(1)} км`;
+      return `${Math.round(meters)} м`;
+    };
+
+    const updateVerticalScale = () => {
+      if (!scaleLabelEl) return;
+      const size = map.getSize();
+      const x = 16;
+      const yBottom = size.y - 34;
+      const yTop = yBottom - scaleHeightPx;
+      const bottom = map.containerPointToLatLng([x, yBottom]);
+      const top = map.containerPointToLatLng([x, yTop]);
+      const meters = map.distance(top, bottom);
+      scaleLabelEl.textContent = formatScaleDistance(meters);
+    };
+    updateVerticalScale();
+    map.on('zoom', updateVerticalScale);
+    map.on('move', updateVerticalScale);
+
+    const recenterVerticalScale = () => {
+      const mapContainer = map.getContainer();
+      const controlContainer = (verticalScaleControl as any).getContainer?.() as HTMLElement | undefined;
+      if (!mapContainer || !controlContainer) return;
+      const top = (mapContainer.clientHeight - scaleHeightPx) / 2;
+      controlContainer.style.marginTop = '0';
+      controlContainer.style.marginLeft = '6px';
+      controlContainer.style.transform = `translateY(${Math.round(top)}px)`;
+    };
+    recenterVerticalScale();
+    map.on('resize', recenterVerticalScale);
+    map.on('zoom', recenterVerticalScale);
+
     // Add Layer Groups
     markersGroupRef.current = L.layerGroup().addTo(map);
     floodGroupRef.current = L.layerGroup().addTo(map);
@@ -1615,8 +2020,9 @@ export default function HydroMap({
       maxZoom: 19,
       crossOrigin: 'anonymous',
       opacity: layers.water ? 1.0 : 0.0,
-      currentLevelRef: currentLevelRef,
+      levelsByBodyRef: levelsByBodyRef,
       tileCanvasCacheRef: tileCanvasCacheRef,
+      demTileStoreRef: demTileStoreRef,
       zIndex: 100
     });
     waterOverlayRef.current = waterOverlay;
@@ -1629,6 +2035,7 @@ export default function HydroMap({
     });
 
     waterOverlay.addTo(map);
+    void prefetchVisibleDemTiles(false);
 
     // Track mouse coordinates for dynamic depth & elevation profile
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
@@ -1636,33 +2043,21 @@ export default function HydroMap({
       const lng = e.latlng.lng;
       hoveredLatLngRef.current = { lat, lng };
 
-      // Trigger debounced real-world elevation fetch from Open-Meteo
+      // Trigger debounced DEM point sampling
       fetchElevationOnHoverRef.current(lat, lng);
 
       const realElev = getRealElevationValueRef.current(lat, lng);
 
-      if (realElev === null) {
-        setHoverInfo({
-          lat: Number(lat.toFixed(4)),
-          lng: Number(lng.toFixed(4)),
-          elevation: 0,
-          depth: 0,
-          zoneType: 'land',
-          zoneName: 'Загрузка...',
-          isLoading: true
-        });
-        return;
-      }
-
       if (!layersRef.current.water) {
+        const fallbackElevation = realElev !== null ? realElev : getStaticLandElevation(lat, lng, levelsByBodyRef.current);
         // If water layer is disabled, treat everything as dry land
         setHoverInfo({
           lat: Number(lat.toFixed(4)),
           lng: Number(lng.toFixed(4)),
-          elevation: realElev,
+          elevation: fallbackElevation,
           depth: 0,
           zoneType: 'land',
-          zoneName: realElev > 400 ? 'Горный хребет (Саяны)' : realElev > 250 ? 'Возвышенность' : 'Низменность (Суша)',
+          zoneName: fallbackElevation > 400 ? 'Горный хребет (Саяны)' : fallbackElevation > 250 ? 'Возвышенность' : 'Низменность (Суша)',
           isLoading: false
         });
         return;
@@ -1671,7 +2066,7 @@ export default function HydroMap({
       const profile = calculateGeoProfile(
         lat,
         lng,
-        currentLevelRef.current,
+        levelsByBodyRef.current,
         currentZoomRef.current,
         tileCanvasCacheRef.current,
         getRealElevationValueRef.current
@@ -1690,15 +2085,28 @@ export default function HydroMap({
     // Handle zoomend to dynamically scale river widths
     map.on('zoomend', () => {
       setZoom(map.getZoom());
+      if (layersRef.current.water) {
+        void prefetchVisibleDemTiles(true);
+      }
+    });
+
+    map.on('moveend', () => {
+      if (layersRef.current.water) {
+        void prefetchVisibleDemTiles(true);
+      }
     });
 
     return () => {
       if (mapRef.current) {
+        map.off('resize', recenterVerticalScale);
+        map.off('zoom', recenterVerticalScale);
+        map.off('zoom', updateVerticalScale);
+        map.off('move', updateVerticalScale);
         mapRef.current.remove();
         mapRef.current = null;
       }
     };
-  }, []);
+  }, [prefetchVisibleDemTiles]);
 
   // Sync Base Tile Layer based on viewType
   useEffect(() => {
@@ -1745,14 +2153,16 @@ export default function HydroMap({
     waterOverlay.setOpacity(layers.water ? 1.0 : 0.0);
     
     if (layers.water) {
+      void prefetchVisibleDemTiles(true);
+    } else {
       waterOverlay.redrawInPlace();
     }
-  }, [layers.water, waterState.currentLevel]);
+  }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles]);
 
   // Sync Vector Flooding and Shallows Features
   useEffect(() => {
     if (floodGroupRef.current) floodGroupRef.current.clearLayers();
-  }, [layers.water, waterState.currentLevel]);
+  }, [layers.water, waterState.levelsByBody]);
 
   // Sync Ice Cover Layers
   useEffect(() => {
@@ -1785,101 +2195,14 @@ export default function HydroMap({
 
   // Sync Monitoring Stations Markers
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
     if (markersGroupRef.current) markersGroupRef.current.clearLayers();
-
-    if (layers.stations) {
-      stations.forEach((station) => {
-        const isSelected = station.id === selectedStationId;
-        const isCrit = station.currentLevel >= station.criticalLevelHigh || station.currentLevel <= station.criticalLevelLow;
-        const levelSign = station.currentLevel > 0 ? `+${station.currentLevel}` : `${station.currentLevel}`;
-
-        const iconHtml = `
-          <div class="flex flex-col items-center">
-            <div class="shadow-md rounded-full px-2 py-0.5 text-[10px] font-bold font-mono text-white flex items-center justify-center border transition-all ${
-              isCrit 
-                ? 'bg-rose-500 border-rose-600 animate-pulse scale-110' 
-                : isSelected
-                  ? 'bg-blue-600 border-blue-700 ring-2 ring-blue-300'
-                  : 'bg-slate-800 border-slate-900'
-            }">
-              ${levelSign}
-            </div>
-            <div class="w-2.5 h-2.5 rounded-full border-2 border-white -mt-0.5 shadow transition-all ${
-              isCrit ? 'bg-rose-500' : isSelected ? 'bg-blue-600' : 'bg-slate-800'
-            }"></div>
-          </div>
-        `;
-
-        const customIcon = L.divIcon({
-          html: iconHtml,
-          className: 'custom-station-marker',
-          iconSize: [50, 40],
-          iconAnchor: [25, 25]
-        });
-
-        const marker = L.marker([station.lat, station.lng], { icon: customIcon })
-          .addTo(markersGroupRef.current!)
-          .on('click', () => {
-            onStationSelect(station);
-            map.setView([station.lat, station.lng], Math.max(map.getZoom(), 7), { animate: true });
-          });
-
-        marker.bindPopup(`
-          <div class="p-1 text-slate-800">
-            <h4 class="font-extrabold text-sm border-b pb-1 mb-1 text-slate-900">${station.name}</h4>
-            <div class="text-xs space-y-1">
-              <div>Уровень воды: <span class="font-bold font-mono ${isCrit ? 'text-rose-600' : 'text-emerald-600'}">${levelSign} см</span></div>
-              <div>Критический высокий порог: <span class="font-bold text-rose-500">${station.criticalLevelHigh} см</span></div>
-              <div>Тип поста: <span class="font-semibold text-slate-600">${station.stationType === 'river' ? 'Речной пост' : 'Водохранилище'}</span></div>
-            </div>
-          </div>
-        `);
-      });
-    }
+    // Hydropost map info is intentionally hidden.
   }, [layers.stations, stations, selectedStationId]);
 
   // Sync Shipping and Krasnoyarsk GES Layers
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
     if (flowGroupRef.current) flowGroupRef.current.clearLayers();
-
-    if (layers.shipping) {
-      // 2. Draw Krasnoyarsk GES Marker
-      const gesCoords: [number, number] = [55.9341, 92.2923];
-      const gesStatusHtml = `
-        <div class="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500 border border-emerald-600 shadow-md text-white rounded-full text-[10px] font-extrabold uppercase whitespace-nowrap leading-none ${
-          waterState.isGesGatesOpen ? 'bg-rose-500 border-rose-600 animate-pulse' : 'bg-emerald-500 border-emerald-600'
-        }">
-          <span class="w-1.5 h-1.5 rounded-full bg-white animate-ping"></span>
-          Красноярская ГЭС: ${waterState.gesDischargeRate} м³/с
-        </div>
-      `;
-
-      const gesIcon = L.divIcon({
-        html: gesStatusHtml,
-        className: 'ges-marker',
-        iconSize: [160, 30],
-        iconAnchor: [80, 15]
-      });
-
-      L.marker(gesCoords, { icon: gesIcon })
-        .addTo(flowGroupRef.current!)
-        .bindPopup(`
-          <div class="p-2 text-slate-800">
-            <h4 class="font-extrabold text-xs text-slate-900">Красноярская ГЭС им. 50-летия СССР</h4>
-            <p class="text-xs text-slate-500 mt-1">Одна из мощнейших гидроэлектростанций мира. Является ключевым регулятором уровня воды в Енисее.</p>
-            <div class="text-xs space-y-1 border-t pt-2 mt-2">
-              <div>Текущий расход воды: <span class="font-bold text-emerald-600">${waterState.gesDischargeRate} м³/с</span></div>
-              <div>Водосбросные шандоры: <span class="font-bold ${waterState.isGesGatesOpen ? 'text-red-500' : 'text-slate-600'}">${waterState.isGesGatesOpen ? 'ОТКРЫТЫ (Холостой сброс)' : 'ЗАКРЫТЫ'}</span></div>
-            </div>
-          </div>
-        `);
-    }
+    // GES map info is intentionally hidden.
   }, [layers.shipping, waterState.isGesGatesOpen, waterState.gesDischargeRate, waterState.currentLevel]);
 
   // Zoom control triggers
@@ -1890,7 +2213,7 @@ export default function HydroMap({
   };
 
   return (
-    <div className="relative w-full h-[580px] bg-slate-50 border border-slate-200 rounded-2xl overflow-hidden shadow-inner flex flex-col">
+    <div className="relative w-full h-full min-h-0 bg-slate-50 border border-slate-200 rounded-2xl overflow-hidden shadow-inner flex flex-col">
       
       {/* 1. MAP CANVAS HOLDER */}
       <div 
@@ -1940,11 +2263,13 @@ export default function HydroMap({
                 {hoverInfo.isLoading ? (
                   <div className="h-5 w-16 bg-slate-200 animate-pulse rounded mt-0.5"></div>
                 ) : (
-                  <div className={`font-extrabold font-mono text-sm mt-0.5 ${hoverInfo.depth > 0 ? 'text-blue-600' : 'text-slate-400'}`}>
-                    {hoverInfo.depth > 0 ? `${hoverInfo.depth} м` : '—'}
+                  <div className={`font-extrabold font-mono text-sm mt-0.5 ${zoom >= MIN_DEPTH_RENDER_ZOOM && hoverInfo.depth > 0 ? 'text-blue-600' : 'text-slate-400'}`}>
+                    {zoom >= MIN_DEPTH_RENDER_ZOOM && hoverInfo.depth > 0 ? `${hoverInfo.depth} м` : '—'}
                   </div>
                 )}
-                <div className="text-[8px] text-slate-400">толща водоема</div>
+                <div className="text-[8px] text-slate-400">
+                  {zoom >= MIN_DEPTH_RENDER_ZOOM ? 'толща водоема' : `приблизьте карту (z${MIN_DEPTH_RENDER_ZOOM}+)`}
+                </div>
               </div>
             </div>
 
@@ -2004,34 +2329,6 @@ export default function HydroMap({
           </button>
         </div>
 
-        {/* Legend Panel */}
-        <div className="hidden md:block p-3 bg-white border border-slate-200 rounded-xl shadow-md text-left w-[180px]">
-          <h4 className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider mb-2 flex items-center gap-1">
-            <Info size={12} className="text-blue-500" /> Состояние Енисея
-          </h4>
-          <div className="space-y-1.5 text-xs">
-            <div className="flex justify-between">
-              <span className="text-slate-500">Сброс ГЭС:</span>
-              <span className="font-bold text-slate-800 font-mono">{waterState.gesDischargeRate} м³/с</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Уровень:</span>
-              <span className={`font-bold font-mono ${waterState.currentLevel >= 500 ? 'text-rose-500' : 'text-slate-800'}`}>
-                {waterState.currentLevel > 0 ? `+${waterState.currentLevel}` : waterState.currentLevel} см
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Лед:</span>
-              <span className="font-bold text-slate-800">{iceState.averageThickness} см</span>
-            </div>
-            <div className="pt-1.5 border-t border-slate-100 flex justify-between items-center text-[10px]">
-              <span className="text-slate-400 font-semibold">Водосброс ГЭС:</span>
-              <span className={`px-1.5 py-0.5 rounded font-extrabold text-[8px] uppercase ${waterState.isGesGatesOpen ? 'bg-rose-500 text-white' : 'bg-emerald-500 text-white'}`}>
-                {waterState.isGesGatesOpen ? 'ОТКРЫТ' : 'НОРМА'}
-              </span>
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* 4. DYNAMIC ACCESSIBLE SLIDER ON MAP (Ручной переключатель уровня воды) */}
@@ -2041,15 +2338,15 @@ export default function HydroMap({
             <Activity size={13} className="text-blue-500 animate-pulse" /> Уровень воды (ручной)
           </span>
           <span className="font-mono font-bold text-blue-600 text-xs">
-            {waterState.currentLevel > 0 ? `+${waterState.currentLevel}` : waterState.currentLevel} см
+            {relativeWaterLevel > 0 ? `+${relativeWaterLevel}` : relativeWaterLevel} см
           </span>
         </div>
         
         {onWaterLevelChange && (
           <input 
             type="range"
-            min="-100"
-            max="1000"
+            min="-900"
+            max="600"
             value={waterState.currentLevel}
             onChange={(e) => onWaterLevelChange(parseInt(e.target.value))}
             className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-500"
@@ -2057,9 +2354,9 @@ export default function HydroMap({
         )}
         
         <div className="flex justify-between text-[8px] text-slate-400 font-mono font-bold mt-1">
-          <span>-100см (Межень)</span>
-          <span>+300см (Выход)</span>
-          <span className="text-rose-500">+800см (Опасный)</span>
+          <span>-500см</span>
+          <span>0см (База)</span>
+          <span className="text-rose-500">+1000см</span>
         </div>
       </div>
     </div>

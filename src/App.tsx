@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { 
   WaterLevelState, 
+  WaterLevelsByBody,
   IceState, 
   WeatherData, 
   MapLayerConfig, 
@@ -10,28 +11,38 @@ import {
 import HydroMap from './components/HydroMap';
 import SearchSidebar from './components/SearchSidebar';
 import { 
-  Anchor, 
-  Clock, 
-  RefreshCw, 
-  Compass, 
-  Waves, 
-  Info,
-  Layers,
-  Flame,
-  AlertTriangle,
-  MapPin,
-  TrendingUp,
-  Snowflake,
   ShieldAlert
 } from 'lucide-react';
+
+const BASE_SCENARIO_LEVEL = -400;
+
+const DEFAULT_WATER_LEVELS_BY_BODY: WaterLevelsByBody = {
+  river: BASE_SCENARIO_LEVEL,
+  reservoir: BASE_SCENARIO_LEVEL,
+  lakeBele: BASE_SCENARIO_LEVEL,
+  lakeShira: BASE_SCENARIO_LEVEL,
+  lakeTagar: BASE_SCENARIO_LEVEL
+};
+
+function applyGlobalLevel(level: number, levelsByBody: WaterLevelsByBody = DEFAULT_WATER_LEVELS_BY_BODY): WaterLevelsByBody {
+  return {
+    ...levelsByBody,
+    river: level,
+    reservoir: level,
+    lakeBele: level,
+    lakeShira: level,
+    lakeTagar: level
+  };
+}
 
 export default function App() {
   // 1. Central Hydrology and Environmental States (Yenisey / Krasnoyarsk context)
   const [waterState, setWaterState] = useState<WaterLevelState>({
-    currentLevel: 120, // normal level in cm above gauge zero
-    targetLevel: 120,
+    currentLevel: BASE_SCENARIO_LEVEL,
+    targetLevel: BASE_SCENARIO_LEVEL,
     isGesGatesOpen: false,
-    gesDischargeRate: 2600 // starting discharge in m³/s
+    gesDischargeRate: 2600, // starting discharge in m³/s
+    levelsByBody: DEFAULT_WATER_LEVELS_BY_BODY
   });
 
   const [iceState, setIceState] = useState<IceState>({
@@ -61,29 +72,10 @@ export default function App() {
 
   const [viewType, setViewType] = useState<MapViewType>('scheme');
   const [selectedStation, setSelectedStation] = useState<MonitoringStation | null>(null);
-  const [mockTime, setMockTime] = useState<string>('');
-
-  // Setup current local clock (Krasnoyarsk UTC+7 style)
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      // Krasnoyarsk is UTC+7, which is +4 hours from Moscow. Let's format it nicely.
-      const options: Intl.DateTimeFormatOptions = {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        timeZone: 'Asia/Krasnoyarsk'
-      };
-      setMockTime(now.toLocaleTimeString('ru-RU', options));
-    };
-    updateTime();
-    const interval = setInterval(updateTime, 1000);
-    return () => clearInterval(interval);
-  }, []);
 
   // 2. Monitoring Stations Data Synchronization with real-world Yenisey physics
   const getRecalculatedStations = (): MonitoringStation[] => {
-    const baseLevel = waterState.currentLevel;
+    const baseLevel = waterState.levelsByBody.river;
     const discharge = waterState.gesDischargeRate;
 
     // We calculate levels at different gauge stations along the Yenisey river:
@@ -158,7 +150,7 @@ export default function App() {
   };
 
   const stations = useMemo(() => getRecalculatedStations(), [
-    waterState.currentLevel,
+    waterState.levelsByBody.river,
     waterState.gesDischargeRate,
     iceState.averageThickness,
     weather.temperature
@@ -167,76 +159,9 @@ export default function App() {
     ? stations.find(s => s.id === selectedStation.id) || null 
     : null;
 
-  // Reset all simulation parameters to default baseline levels
-  const handleResetState = () => {
-    setWaterState({
-      currentLevel: 120,
-      targetLevel: 120,
-      isGesGatesOpen: false,
-      gesDischargeRate: 2600
-    });
-    setIceState({
-      averageThickness: 0,
-      iceCoverage: 0,
-      iceType: 'none',
-      crackRisk: 'low'
-    });
-    setWeather({
-      temperature: 22,
-      windSpeed: 3,
-      windDirection: 'SW',
-      precipitation: 'none',
-      humidity: 55,
-      pressure: 745
-    });
-    setLayers({
-      water: true,
-      ice: false,
-      weather: false,
-      shipping: true,
-      stations: true,
-      depth: true
-    });
-  };
-
-  // Global warnings evaluation based on levels
-  const hasCriticalFlooding = stations.some(s => s.isCritical);
-
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-800 font-sans flex flex-col transition-colors duration-300">
-      
-      {/* 1. PROFESSIONAL YANDEX MAPS-STYLE HEADER */}
-      <header className="sticky top-0 z-40 bg-white border-b border-slate-200/80 shadow-sm px-6 py-3.5 flex flex-wrap justify-between items-center gap-4">
-        
-        {/* Brand identity */}
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-md">
-            <Anchor className="stroke-[2.5]" size={22} />
-          </div>
-        </div>
-
-        {/* Dashboard Status Controls */}
-        <div className="flex items-center gap-4 text-xs">
-          
-          {/* Krasnoyarsk Local Time indicator */}
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200/60 rounded-full font-mono text-slate-600">
-            <Clock size={13} className="text-slate-400" />
-            <span className="font-bold">{mockTime || '00:00:00'}</span>
-          </div>
-
-          {/* Master Reset Button */}
-          <button 
-            onClick={handleResetState}
-            className="flex items-center justify-center w-8 h-8 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-full cursor-pointer shadow-sm transition-all"
-            title="Сбросить все параметры к норме"
-          >
-            <RefreshCw size={13} className="text-slate-500" />
-          </button>
-        </div>
-      </header>
-
-      {/* 2. CORE WORKSPACE */}
-      <main className="flex-1 p-4 lg:p-6 max-w-7xl mx-auto w-full flex flex-col gap-6">
+    <div className="h-screen w-screen overflow-hidden bg-[#f8fafc] text-slate-800 font-sans flex flex-col transition-colors duration-300">
+      <main className="flex-1 min-h-0 p-2 lg:p-3 w-full flex flex-col gap-3">
         
         {/* Dynamic warning banner if flooding or severe GES discharges are active */}
         {waterState.gesDischargeRate >= 7000 && (
@@ -253,7 +178,7 @@ export default function App() {
         )}
 
         {/* TOP LEVEL: SIDEPANEL & INTERACTIVE LEAFLET GEO-MAP CONTAINER */}
-        <div className="flex flex-col md:flex-row gap-6">
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-3">
           {/* Yandex Maps-style side search & presets console */}
           <SearchSidebar
             waterState={waterState}
@@ -272,7 +197,7 @@ export default function App() {
           />
 
           {/* Interactive OSM Geo Map */}
-          <div className="flex-1 flex flex-col gap-4">
+          <div className="flex-1 min-h-0 flex flex-col">
             <HydroMap
               waterState={waterState}
               iceState={iceState}
@@ -282,94 +207,16 @@ export default function App() {
               stations={stations}
               onStationSelect={setSelectedStation}
               selectedStationId={selectedStation ? selectedStation.id : null}
-              onWaterLevelChange={(level) => setWaterState(prev => ({ ...prev, currentLevel: level }))}
+              onWaterLevelChange={(level) => setWaterState(prev => ({
+                ...prev,
+                currentLevel: level,
+                levelsByBody: applyGlobalLevel(level, prev.levelsByBody)
+              }))}
             />
           </div>
         </div>
 
-        {/* BOTTOM DETAILS GRID - ADVANCED TECHNICAL INFO CARD */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-left">
-          
-          <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-                <Waves size={18} />
-              </div>
-              <h3 className="font-extrabold text-sm text-slate-800 uppercase tracking-tight">Режим реки Енисей</h3>
-            </div>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Енисей — величайшая река Сибири с ярко выраженным весенним половодьем и летне-осенними паводками. В зимний период регулируется водохранилищем Саяно-Шушенской и Красноярской ГЭС.
-            </p>
-            <div className="mt-4 pt-3 border-t border-slate-150 space-y-2 text-xs font-mono">
-              <div className="flex justify-between text-slate-600">
-                <span>Базис замера:</span>
-                <span className="font-bold text-slate-800">Балтийская система (БСВ)</span>
-              </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Средний годовой сток:</span>
-                <span className="font-bold text-slate-800">19 800 м³/с</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
-                <TrendingUp size={18} />
-              </div>
-              <h3 className="font-extrabold text-sm text-slate-800 uppercase tracking-tight">Красноярский гидроузел</h3>
-            </div>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Плотиной ГЭС образовано Красноярское море объемом 73 км³. Нормальный подпорный уровень (НПУ) равен 243 метрам, превышение которого ведет к открытию водосброса.
-            </p>
-            <div className="mt-4 pt-3 border-t border-slate-150 space-y-2 text-xs font-mono">
-              <div className="flex justify-between text-slate-600">
-                <span>Сбросной лимит Красноярска:</span>
-                <span className="font-bold text-slate-800">~6 000 м³/с</span>
-              </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Текущая пропускная способность:</span>
-                <span className="font-bold text-slate-800">14 000 м³/с</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="p-2 bg-sky-50 text-sky-600 rounded-xl">
-                <Snowflake size={18} />
-              </div>
-              <h3 className="font-extrabold text-sm text-slate-800 uppercase tracking-tight">Ледовые переправы и риски</h3>
-            </div>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Особенность Енисея ниже ГЭС — полынья длиной 100-200 км, парящая всю зиму. На остальной части края лед стабилен и служит основной транспортной артерией зимой (зимники).
-            </p>
-            <div className="mt-4 pt-3 border-t border-slate-150 space-y-2 text-xs font-mono">
-              <div className="flex justify-between text-slate-600">
-                <span>Минимум для пешеходов:</span>
-                <span className="font-bold text-slate-800">15 см</span>
-              </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Минимум для автомобилей:</span>
-                <span className="font-bold text-slate-800">45-50 см</span>
-              </div>
-            </div>
-          </div>
-
-        </div>
       </main>
-
-      {/* 3. FOOTER INFO DETAILS */}
-      <footer className="mt-auto py-5 bg-white border-t border-slate-200/80 text-xs text-slate-400 font-mono">
-        <div className="max-w-7xl mx-auto px-6 flex flex-wrap justify-between gap-4 items-center">
-          <div>
-            Система мониторинга вод Енисейского бассейнового управления • ГУ МЧС по Красноярскому краю
-          </div>
-          <div>
-            © {new Date().getFullYear()} ГидроКарта Красноярского Края
-          </div>
-        </div>
-      </footer>
     </div>
   );
 }

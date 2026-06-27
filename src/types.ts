@@ -12,7 +12,12 @@ export interface WaterLevelState {
   targetLevel: number; // for smooth animation transitions
   isGesGatesOpen: boolean; // whether the Krasnoyarsk Hydroelectric Station spillway gates are open
   gesDischargeRate: number; // water discharge rate in m³/s (e.g. 2000 to 12000)
+  levelsByBody: WaterLevelsByBody;
 }
+
+export type WaterBodyId = 'river' | 'reservoir' | 'lakeBele' | 'lakeShira' | 'lakeTagar';
+
+export type WaterLevelsByBody = Record<WaterBodyId, number>;
 
 export interface IceState {
   averageThickness: number; // average thickness in cm (0 to 150)
