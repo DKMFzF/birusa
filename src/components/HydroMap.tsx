@@ -1,5 +1,5 @@
 
-import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { 
   WaterLevelState, 
   WaterLevelsByBody,
@@ -12,7 +12,6 @@ import {
   NavigationMarker,
   NavigationMarkerType,
   SurfaceType,
-  WaterRouteNode,
   WaterRouteResult
 } from '../types';
 import { 
@@ -36,15 +35,10 @@ import {
   getTilesForBounds
 } from '../utils/elevationTiles';
 import {
-  attachPassableNodeToGraph,
-  buildRouteAcrossWaypoints,
   findAutomaticWaterRoute,
-  buildWaterGraph,
-  buildWaterGraphFromTiles,
-  RenderedWaterTile,
-  WaterGraph,
   WaterPointClassification
 } from '../utils/waterRouting';
+import { pickRoutingZoom, WaterTileStore } from '../utils/waterTiles';
 
 interface HydroMapProps {
   waterState: WaterLevelState;
@@ -302,9 +296,8 @@ const FLOOD_SURFACE_ATTENUATION_PER_DEGREE = 190;
 const MIN_DEPTH_RENDER_ZOOM = 8;
 const MARKERS_STORAGE_KEY = 'hydromap.navigationMarkers.v1';
 const LAST_ROUTE_STORAGE_KEY = 'hydromap.lastRoute.v1';
-const ROUTE_GRAPH_BUFFER_RATIO = 0.25;
-const ROUTE_GRAPH_MAX_TILES = 120;
-const ROUTE_GRAPH_REBUILD_DEBOUNCE_MS = 180;
+const ROUTE_TILE_BUDGET = 80;
+const ROUTE_REBUILD_DEBOUNCE_MS = 220;
 
 const RIVER_SURFACE_PROFILE: Array<{ progress: number; elevation: number }> = [
   { progress: 0.0, elevation: 243.0 },
@@ -450,30 +443,6 @@ function tileToLatLng(x: number, y: number, z: number): { lat: number; lng: numb
   const latRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y / n))));
   const lat = (latRad * 180) / Math.PI;
   return { lat, lng };
-}
-
-function parseTileKey(tileKey: string): { x: number; y: number; z: number } | null {
-  const [xRaw, yRaw, zRaw] = tileKey.split(':');
-  const x = Number(xRaw);
-  const y = Number(yRaw);
-  const z = Number(zRaw);
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-    return null;
-  }
-  return { x, y, z };
-}
-
-function tileIntersectsBounds(
-  tile: { x: number; y: number; z: number },
-  bounds: L.LatLngBounds
-): boolean {
-  const northWest = tileToLatLng(tile.x, tile.y, tile.z);
-  const southEast = tileToLatLng(tile.x + 1, tile.y + 1, tile.z);
-  const tileBounds = L.latLngBounds(
-    [southEast.lat, northWest.lng],
-    [northWest.lat, southEast.lng]
-  );
-  return bounds.intersects(tileBounds);
 }
 
 function getClosestSegmentDistanceFast(
@@ -1969,80 +1938,31 @@ function getSurfaceColor(surface: SurfaceType): string {
   }
 }
 
-function cloneGraph(graph: WaterGraph): WaterGraph {
-  const nodes = new Map<string, WaterRouteNode>();
-  const edgesByNode = new Map<string, any[]>();
-  graph.nodes.forEach((value, key) => {
-    nodes.set(key, { ...value });
-  });
-  graph.edgesByNode.forEach((edges, key) => {
-    edgesByNode.set(key, edges.map((edge) => ({ ...edge })));
-  });
-  return { nodes, edgesByNode } as WaterGraph;
-}
+// Collects river/reservoir centerline points within the A->B bounding box.
+// Used only to size the lateral search corridor so river meanders stay inside it.
+function buildCorridorCenterline(
+  start: [number, number],
+  end: [number, number]
+): [number, number][] {
+  const minLat = Math.min(start[0], end[0]) - 0.05;
+  const maxLat = Math.max(start[0], end[0]) + 0.05;
+  const minLng = Math.min(start[1], end[1]) - 0.05;
+  const maxLng = Math.max(start[1], end[1]) + 0.05;
 
-function mergeWaterGraphs(baseGraph: WaterGraph, overlayGraph: WaterGraph): WaterGraph {
-  const merged = cloneGraph(baseGraph);
-  const nodeIdMap = new Map<string, string>();
-  let suffix = 1;
-
-  overlayGraph.nodes.forEach((node, nodeId) => {
-    const existing = merged.nodes.get(nodeId);
-    if (!existing) {
-      merged.nodes.set(nodeId, { ...node });
-      merged.edgesByNode.set(nodeId, merged.edgesByNode.get(nodeId) ?? []);
-      nodeIdMap.set(nodeId, nodeId);
-      return;
-    }
-
-    if (existing.lat === node.lat && existing.lng === node.lng) {
-      nodeIdMap.set(nodeId, nodeId);
-      return;
-    }
-
-    let mappedId = `tile-${nodeId}-${suffix++}`;
-    while (merged.nodes.has(mappedId)) {
-      mappedId = `tile-${nodeId}-${suffix++}`;
-    }
-    merged.nodes.set(mappedId, { ...node, id: mappedId });
-    merged.edgesByNode.set(mappedId, []);
-    nodeIdMap.set(nodeId, mappedId);
-  });
-
-  const seenUndirected = new Set<string>();
-  overlayGraph.edgesByNode.forEach((edges, fromId) => {
-    for (const edge of edges) {
-      const mappedFrom = nodeIdMap.get(fromId);
-      const mappedTo = nodeIdMap.get(edge.to);
-      if (!mappedFrom || !mappedTo || mappedFrom === mappedTo) {
-        continue;
+  const collected: [number, number][] = [];
+  for (const course of [SMOOTH_YENISEY_COURSE, SMOOTH_RESERVOIR_COURSE]) {
+    for (const point of course) {
+      if (
+        point[0] >= minLat &&
+        point[0] <= maxLat &&
+        point[1] >= minLng &&
+        point[1] <= maxLng
+      ) {
+        collected.push([point[0], point[1]]);
       }
-      const key = mappedFrom < mappedTo ? `${mappedFrom}|${mappedTo}` : `${mappedTo}|${mappedFrom}`;
-      if (seenUndirected.has(key)) {
-        continue;
-      }
-      seenUndirected.add(key);
-
-      const forward = merged.edgesByNode.get(mappedFrom) ?? [];
-      const backward = merged.edgesByNode.get(mappedTo) ?? [];
-      forward.push({
-        from: mappedFrom,
-        to: mappedTo,
-        distanceKm: edge.distanceKm,
-        surface: edge.surface
-      });
-      backward.push({
-        from: mappedTo,
-        to: mappedFrom,
-        distanceKm: edge.distanceKm,
-        surface: edge.surface
-      });
-      merged.edgesByNode.set(mappedFrom, forward);
-      merged.edgesByNode.set(mappedTo, backward);
     }
-  });
-
-  return merged;
+  }
+  return collected;
 }
 
 export default function HydroMap({
@@ -2084,12 +2004,12 @@ export default function HydroMap({
   const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>('start');
   const [routeResult, setRouteResult] = useState<WaterRouteResult | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
-  const [routeGraphStatus, setRouteGraphStatus] = useState<'idle' | 'building' | 'ready'>('idle');
-  const [routeGraphRevision, setRouteGraphRevision] = useState(0);
+  const [routeStatus, setRouteStatus] = useState<'idle' | 'building' | 'ready'>('idle');
   const navigationMarkersRef = useRef<NavigationMarker[]>([]);
   const routeSelectionModeRef = useRef<RouteSelectionMode>('start');
-  const routeGraphDebounceRef = useRef<NodeJS.Timeout | null>(null);
-  const routeGraphCacheRef = useRef<{ key: string; graph: WaterGraph } | null>(null);
+  const waterTileStoreRef = useRef<WaterTileStore>(new WaterTileStore());
+  const routeRequestIdRef = useRef(0);
+  const routeDebounceRef = useRef<NodeJS.Timeout | null>(null);
 
   const [fetchedElevations, setFetchedElevations] = useState<Record<string, number>>({});
   const elevationCacheRef = useRef<Map<string, number>>(new Map());
@@ -2192,8 +2112,8 @@ export default function HydroMap({
       if (elevationTimeoutRef.current) {
         clearTimeout(elevationTimeoutRef.current);
       }
-      if (routeGraphDebounceRef.current) {
-        clearTimeout(routeGraphDebounceRef.current);
+      if (routeDebounceRef.current) {
+        clearTimeout(routeDebounceRef.current);
       }
     };
   }, []);
@@ -2230,118 +2150,6 @@ export default function HydroMap({
     }
     return { passable: true, surface: 'river' };
   }, []);
-
-  const hasRouteIntent = useMemo(
-    () => navigationMarkers.some((item) => item.type === 'start' || item.type === 'finish'),
-    [navigationMarkers]
-  );
-
-  const scheduleRouteGraphRebuild = useCallback(() => {
-    if (routeGraphDebounceRef.current) {
-      clearTimeout(routeGraphDebounceRef.current);
-    }
-    if (!layersRef.current.water) {
-      return;
-    }
-    const hasRoutePoints = navigationMarkersRef.current.some(
-      (item) => item.type === 'start' || item.type === 'finish'
-    );
-    if (!hasRoutePoints) {
-      return;
-    }
-    setRouteGraphStatus('building');
-    routeGraphDebounceRef.current = setTimeout(() => {
-      setRouteGraphRevision((prev) => prev + 1);
-    }, ROUTE_GRAPH_REBUILD_DEBOUNCE_MS);
-  }, []);
-
-  const collectRenderedTilesForRouting = useCallback((): {
-    tiles: RenderedWaterTile[];
-    tileKeys: string[];
-  } => {
-    const map = mapRef.current;
-    if (!map) {
-      return { tiles: [], tileKeys: [] };
-    }
-
-    const currentZoom = Math.round(currentZoomRef.current);
-    const bufferedBounds = map.getBounds().pad(ROUTE_GRAPH_BUFFER_RATIO);
-    const collected: Array<{ key: string; tile: RenderedWaterTile }> = [];
-
-    tileCanvasCacheRef.current.forEach((canvas, key) => {
-      const parsed = parseTileKey(key);
-      if (!parsed || parsed.z !== currentZoom) {
-        return;
-      }
-      if (!tileIntersectsBounds(parsed, bufferedBounds)) {
-        return;
-      }
-      collected.push({
-        key,
-        tile: {
-          z: parsed.z,
-          x: parsed.x,
-          y: parsed.y,
-          canvas
-        }
-      });
-    });
-
-    collected.sort((a, b) => a.key.localeCompare(b.key));
-    const limited = collected.slice(0, ROUTE_GRAPH_MAX_TILES);
-    return {
-      tileKeys: limited.map((item) => item.key),
-      tiles: limited.map((item) => item.tile)
-    };
-  }, []);
-
-  const routingTilesSnapshot = useMemo(() => {
-    if (!layers.water || !hasRouteIntent) {
-      return { tiles: [] as RenderedWaterTile[], tileKeys: [] as string[] };
-    }
-    return collectRenderedTilesForRouting();
-  }, [layers.water, hasRouteIntent, collectRenderedTilesForRouting, routeGraphRevision, zoom]);
-
-  const globalRiverGraph = useMemo(() => {
-    return buildWaterGraph({
-      courses: [SMOOTH_YENISEY_COURSE, SMOOTH_RESERVOIR_COURSE],
-      classifyPoint
-    });
-  }, [classifyPoint, waterState.levelsByBody, waterState.currentLevel]);
-
-  const baseWaterGraph = useMemo(() => {
-    if (!layers.water || !hasRouteIntent) {
-      return globalRiverGraph;
-    }
-
-    const stepPx = zoom >= 10 ? 6 : 10;
-    const cacheKey = `${routeGraphRevision}|${zoom}|${waterState.currentLevel}|${stepPx}|${routingTilesSnapshot.tileKeys.join('|')}`;
-    if (routeGraphCacheRef.current?.key === cacheKey) {
-      return mergeWaterGraphs(globalRiverGraph, routeGraphCacheRef.current.graph);
-    }
-    if (!routingTilesSnapshot.tiles.length) {
-      return globalRiverGraph;
-    }
-
-    const graph = buildWaterGraphFromTiles({
-      tiles: routingTilesSnapshot.tiles,
-      classifyPoint,
-      stepPx,
-      minAlpha: 1,
-      maxTiles: ROUTE_GRAPH_MAX_TILES
-    });
-    routeGraphCacheRef.current = { key: cacheKey, graph };
-    return mergeWaterGraphs(globalRiverGraph, graph);
-  }, [
-    layers.water,
-    hasRouteIntent,
-    routingTilesSnapshot,
-    routeGraphRevision,
-    zoom,
-    waterState.currentLevel,
-    classifyPoint,
-    globalRiverGraph
-  ]);
 
   const addNavigationMarker = useCallback((
     lat: number,
@@ -2388,8 +2196,7 @@ export default function HydroMap({
     setNavigationMarkers([]);
     setRouteResult(null);
     setRouteError(null);
-    setRouteGraphStatus('idle');
-    routeGraphCacheRef.current = null;
+    setRouteStatus('idle');
     setRouteSelectionMode('start');
   }, []);
 
@@ -2415,33 +2222,6 @@ export default function HydroMap({
       waterOverlay.enqueueTileByCoords(loadedTile);
     });
   }, []);
-
-  useEffect(() => {
-    if (!layers.water || !hasRouteIntent) {
-      setRouteGraphStatus('idle');
-      routeGraphCacheRef.current = null;
-      return;
-    }
-    scheduleRouteGraphRebuild();
-  }, [layers.water, hasRouteIntent, scheduleRouteGraphRebuild]);
-
-  useEffect(() => {
-    routeGraphCacheRef.current = null;
-    if (layers.water && hasRouteIntent) {
-      scheduleRouteGraphRebuild();
-    }
-  }, [waterState.levelsByBody, waterState.currentLevel, layers.water, hasRouteIntent, scheduleRouteGraphRebuild]);
-
-  useEffect(() => {
-    if (!layers.water || !hasRouteIntent) {
-      return;
-    }
-    if (baseWaterGraph.nodes.size === 0) {
-      setRouteGraphStatus('building');
-      return;
-    }
-    setRouteGraphStatus('ready');
-  }, [layers.water, hasRouteIntent, baseWaterGraph]);
 
   const fetchElevationOnHoverRef = useRef(fetchElevationOnHover);
   useEffect(() => {
@@ -2492,50 +2272,106 @@ export default function HydroMap({
     const startMarker = navigationMarkers.find((item) => item.type === 'start');
     const finishMarker = navigationMarkers.find((item) => item.type === 'finish');
 
+    if (routeDebounceRef.current) {
+      clearTimeout(routeDebounceRef.current);
+    }
+
     if (!startMarker || !finishMarker) {
+      routeRequestIdRef.current++;
       setRouteResult(null);
       setRouteError(null);
+      setRouteStatus('idle');
       return;
     }
 
     if (!layers.water) {
+      routeRequestIdRef.current++;
       setRouteResult(null);
       setRouteError('Включите слой воды для построения водного маршрута');
+      setRouteStatus('idle');
       return;
     }
 
-    const startClass = classifyPoint(startMarker.lat, startMarker.lng);
-    if (!startClass.passable) {
-      setRouteResult(null);
-      setRouteError(`Точка "${startMarker.name}" находится вне водной глади`);
-      return;
-    }
-
-    const finishClass = classifyPoint(finishMarker.lat, finishMarker.lng);
-    if (!finishClass.passable) {
-      setRouteResult(null);
-      setRouteError(`Точка "${finishMarker.name}" находится вне водной глади`);
-      return;
-    }
-
-    const result = findAutomaticWaterRoute({
-      start: [startMarker.lat, startMarker.lng],
-      end: [finishMarker.lat, finishMarker.lng],
-      classifyPoint
-    });
-    if (!result) {
-      setRouteResult(null);
-      setRouteError('Маршрут по воде между выбранными точками не найден');
-      return;
-    }
-
-    setRouteResult(result);
+    const start: [number, number] = [startMarker.lat, startMarker.lng];
+    const end: [number, number] = [finishMarker.lat, finishMarker.lng];
+    const store = waterTileStoreRef.current;
+    const requestId = ++routeRequestIdRef.current;
+    setRouteStatus('building');
     setRouteError(null);
-    try {
-      localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(result));
-    } catch (_err) {
-      // Keep persistence best-effort.
-    }
+
+    routeDebounceRef.current = setTimeout(() => {
+      void (async () => {
+        // Build the bounding box covering the A->B arc plus the river centerline, then pad it.
+        const corridorCenterline = buildCorridorCenterline(start, end);
+        const latValues = [start[0], end[0], ...corridorCenterline.map((p) => p[0])];
+        const lngValues = [start[1], end[1], ...corridorCenterline.map((p) => p[1])];
+        const padDeg = Math.min(
+          0.25,
+          Math.max(0.03, Math.hypot(start[0] - end[0], start[1] - end[1]) * 0.12)
+        );
+        const bounds = {
+          north: Math.max(...latValues) + padDeg,
+          south: Math.min(...latValues) - padDeg,
+          east: Math.max(...lngValues) + padDeg,
+          west: Math.min(...lngValues) - padDeg
+        };
+
+        const routingZoom = pickRoutingZoom(bounds, ROUTE_TILE_BUDGET);
+        const tiles = getTilesForBounds(bounds, routingZoom, ROUTE_TILE_BUDGET);
+        await store.prefetchTiles(tiles, () => routeRequestIdRef.current !== requestId);
+
+        if (routeRequestIdRef.current !== requestId) {
+          return;
+        }
+
+        const startWater = await store.sample(start[0], start[1], routingZoom);
+        const endWater = await store.sample(end[0], end[1], routingZoom);
+        if (routeRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (startWater === false) {
+          setRouteResult(null);
+          setRouteError(`Точка "${startMarker.name}" находится вне водной глади`);
+          setRouteStatus('idle');
+          return;
+        }
+        if (endWater === false) {
+          setRouteResult(null);
+          setRouteError(`Точка "${finishMarker.name}" находится вне водной глади`);
+          setRouteStatus('idle');
+          return;
+        }
+
+        const result = findAutomaticWaterRoute({
+          start,
+          end,
+          routingZoom,
+          corridorCenterline,
+          isWater: (lat, lng) => store.sampleLoaded(lat, lng, routingZoom) === true,
+          classifySurface: (lat, lng) => classifyPoint(lat, lng).surface
+        });
+
+        if (routeRequestIdRef.current !== requestId) {
+          return;
+        }
+
+        if (!result) {
+          setRouteResult(null);
+          setRouteError('Маршрут по воде между выбранными точками не найден');
+          setRouteStatus('idle');
+          return;
+        }
+
+        setRouteResult(result);
+        setRouteError(null);
+        setRouteStatus('ready');
+        try {
+          localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(result));
+        } catch (_err) {
+          // Keep persistence best-effort.
+        }
+      })();
+    }, ROUTE_REBUILD_DEBOUNCE_MS);
   }, [navigationMarkers, classifyPoint, layers.water]);
 
   // Initialize Map
@@ -2642,14 +2478,6 @@ export default function HydroMap({
       demTileStoreRef: demTileStoreRef,
       mapRef: mapRef,
       isMapInteractingRef: isMapInteractingRef,
-      onTileRendered: (_coords: L.Coords, _tileKey: string, quality: 'preview' | 'full') => {
-        if (quality === 'full') {
-          scheduleRouteGraphRebuild();
-        }
-      },
-      onTileRemoved: () => {
-        routeGraphCacheRef.current = null;
-      },
       zIndex: 100
     });
     waterOverlayRef.current = waterOverlay;
@@ -2678,7 +2506,6 @@ export default function HydroMap({
         if (!layersRef.current.water) return;
         void prefetchVisibleDemTiles(true);
         (waterOverlay as any).redrawInPlace(false);
-        scheduleRouteGraphRebuild();
       }, 100);
     };
 
@@ -2747,7 +2574,6 @@ export default function HydroMap({
 
     map.on('moveend', () => {
       settleInteraction();
-      scheduleRouteGraphRebuild();
     });
 
     return () => {
@@ -2766,7 +2592,7 @@ export default function HydroMap({
         mapRef.current = null;
       }
     };
-  }, [prefetchVisibleDemTiles, selectRoutePoint, scheduleRouteGraphRebuild]);
+  }, [prefetchVisibleDemTiles, selectRoutePoint]);
 
   // Sync Base Tile Layer based on viewType
   useEffect(() => {
@@ -2815,13 +2641,11 @@ export default function HydroMap({
     if (layers.water) {
       void prefetchVisibleDemTiles(true);
       waterOverlay.redrawInPlace(true);
-      scheduleRouteGraphRebuild();
     } else {
       waterOverlay.cancelDrawQueue();
       waterOverlay.redrawInPlace(false);
-      setRouteGraphStatus('idle');
     }
-  }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles, scheduleRouteGraphRebuild]);
+  }, [layers.water, waterState.levelsByBody, prefetchVisibleDemTiles]);
 
   // Sync Vector Flooding and Shallows Features
   useEffect(() => {
@@ -3001,7 +2825,11 @@ export default function HydroMap({
             </div>
 
             <div className="text-[10px] pt-1 border-t border-slate-100">
-              {routeError ? (
+              {routeStatus === 'building' ? (
+                <div className="text-blue-600 font-semibold animate-pulse">
+                  Строю маршрут по воде...
+                </div>
+              ) : routeError ? (
                 <div className="text-rose-600 font-semibold">{routeError}</div>
               ) : routeResult ? (
                 <div className="text-emerald-600 font-semibold">
