@@ -31,7 +31,8 @@ import {
   XCircle,
   Ship,
   Plus,
-  Pencil
+  Pencil,
+  PanelLeftClose
 } from 'lucide-react';
 
 interface SearchSidebarProps {
@@ -62,6 +63,7 @@ interface SearchSidebarProps {
   currentPayloadKg: number;
   setCurrentPayloadKg: (kg: number) => void;
   onPreviewBoatChange?: (boat: BoatProfile | null) => void;
+  onCollapse?: () => void;
 }
 
 const SEARCH_SUGGESTIONS = [
@@ -99,7 +101,8 @@ export default function SearchSidebar({
   onSaveBoats,
   currentPayloadKg,
   setCurrentPayloadKg,
-  onPreviewBoatChange
+  onPreviewBoatChange,
+  onCollapse
 }: SearchSidebarProps) {
   const [activeTab, setActiveTab] = useState<'layers' | 'settings' | 'savedRoutes' | 'boats'>('layers');
   const [editingBoat, setEditingBoat] = useState<BoatProfile | null>(null);
@@ -172,7 +175,7 @@ export default function SearchSidebar({
 
   return (
     <div className="w-full md:w-[360px] h-full min-h-0 bg-white border border-slate-200/80 rounded-2xl shadow-md flex flex-col overflow-hidden transition-all">
-      <div className="flex border-b border-slate-100 bg-white">
+      <div className="flex border-b border-slate-100 bg-white items-stretch">
         <button
           onClick={() => setActiveTab('layers')}
           className={`flex-1 py-2.5 text-[10px] font-bold border-b-2 transition-all flex items-center justify-center gap-1 ${
@@ -213,6 +216,15 @@ export default function SearchSidebar({
         >
           <RouteIcon size={13} /> Маршруты
         </button>
+        {onCollapse && (
+          <button
+            onClick={onCollapse}
+            className="shrink-0 px-2.5 border-l border-slate-100 text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors"
+            title="Скрыть панель — карта на весь экран"
+          >
+            <PanelLeftClose size={16} />
+          </button>
+        )}
       </div>
 
       {/* 3. SCROLLABLE CONTENTS AREA */}

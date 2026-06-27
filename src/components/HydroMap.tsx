@@ -25,7 +25,8 @@ import {
   Snowflake,
   ShieldAlert,
   MapPin,
-  Flame
+  Flame,
+  PanelLeftOpen
 } from 'lucide-react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -75,6 +76,8 @@ interface HydroMapProps {
   onLoadRouteConsumed?: () => void;
   activeBoat?: BoatProfile;
   currentPayloadKg: number;
+  isSidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
 }
 
 // Coordinates of flooding polygons near Yenisey River in Krasnoyarsk
@@ -1988,7 +1991,9 @@ export default function HydroMap({
   loadRouteRequest,
   onLoadRouteConsumed,
   activeBoat,
-  currentPayloadKg
+  currentPayloadKg,
+  isSidebarOpen = true,
+  onToggleSidebar
 }: HydroMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -3136,14 +3141,31 @@ export default function HydroMap({
     mapRef.current?.setView([58.5, 91.5], 5);
   };
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const timer = window.setTimeout(() => map.invalidateSize(), 320);
+    return () => window.clearTimeout(timer);
+  }, [isSidebarOpen]);
+
   return (
-    <div className="relative w-full h-full min-h-0 bg-slate-50 border border-slate-200 rounded-2xl overflow-hidden shadow-inner flex flex-col">
+    <div className={`relative w-full h-full min-h-0 bg-slate-50 overflow-hidden shadow-inner flex flex-col transition-all duration-300 ${isSidebarOpen ? 'border border-slate-200 rounded-2xl' : 'border-0 rounded-none'}`}>
       
       {/* 1. MAP CANVAS HOLDER */}
-      <div 
-        ref={mapContainerRef} 
-        className="w-full h-full z-10" 
+      <div
+        ref={mapContainerRef}
+        className="w-full h-full z-10"
       />
+
+      {!isSidebarOpen && onToggleSidebar && (
+        <button
+          onClick={onToggleSidebar}
+          className="absolute left-3 top-1/2 -translate-y-1/2 z-30 p-2.5 bg-white border border-slate-200 rounded-xl shadow-md text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors"
+          title="Показать панель управления"
+        >
+          <PanelLeftOpen size={18} />
+        </button>
+      )}
 
       {/* 2. DYNAMIC PROFILE HUD (Real-time depth & elevation data on hover) */}
       <div className="absolute top-4 left-4 p-4 bg-white/95 backdrop-blur-md border border-slate-200/80 rounded-2xl shadow-lg z-20 w-[280px] text-left transition-all duration-200 pointer-events-none">

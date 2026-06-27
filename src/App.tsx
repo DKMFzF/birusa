@@ -98,6 +98,7 @@ export default function App() {
   const [selectedBoatId, setSelectedBoatId] = useState<string>(DEFAULT_BOAT_ID);
   const [currentPayloadKg, setCurrentPayloadKg] = useState(1000);
   const [previewBoat, setPreviewBoat] = useState<BoatProfile | null>(null);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
   useEffect(() => {
     setSavedRoutes(loadSavedRoutes());
@@ -251,7 +252,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#f8fafc] text-slate-800 font-sans flex flex-col transition-colors duration-300">
-      <main className="flex-1 min-h-0 p-2 lg:p-3 w-full flex flex-col gap-3">
+      <main className={`flex-1 min-h-0 w-full flex flex-col transition-all duration-300 ${isSidebarOpen ? 'p-2 lg:p-3 gap-3' : 'p-0 gap-0'}`}>
         
         {/* Dynamic warning banner if flooding or severe GES discharges are active */}
         {waterState.gesDischargeRate >= 7000 && (
@@ -268,9 +269,11 @@ export default function App() {
         )}
 
         {/* TOP LEVEL: SIDEPANEL & INTERACTIVE LEAFLET GEO-MAP CONTAINER */}
-        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-3">
+        <div className={`flex-1 min-h-0 flex flex-col md:flex-row transition-all duration-300 ${isSidebarOpen ? 'gap-3' : 'gap-0'}`}>
           {/* Yandex Maps-style side search & presets console */}
+          {isSidebarOpen && (
           <SearchSidebar
+            onCollapse={() => setIsSidebarOpen(false)}
             waterState={waterState}
             setWaterState={setWaterState}
             iceState={iceState}
@@ -299,10 +302,13 @@ export default function App() {
             setCurrentPayloadKg={setCurrentPayloadKg}
             onPreviewBoatChange={setPreviewBoat}
           />
+          )}
 
           {/* Interactive OSM Geo Map */}
           <div className="flex-1 min-h-0 flex flex-col">
             <HydroMap
+              isSidebarOpen={isSidebarOpen}
+              onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
               waterState={waterState}
               iceState={iceState}
               weather={weather}
