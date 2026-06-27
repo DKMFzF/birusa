@@ -6,76 +6,76 @@
     "mode": "быстрый",
     "config": "без поддува",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 41.4,
-    "max_risk": 2,
-    "remainder_l": 328.6
+    "time_h": 0.58,
+    "fuel_l": 31.9,
+    "max_risk": 3,
+    "remainder_l": 338.1
   },
   {
     "mode": "экономичный",
     "config": "без поддува",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 31.4,
+    "time_h": 0.87,
+    "fuel_l": 31.3,
     "max_risk": 2,
-    "remainder_l": 338.6
+    "remainder_l": 338.7
   },
   {
     "mode": "кратчайший",
     "config": "без поддува",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 36.9,
+    "time_h": 0.65,
+    "fuel_l": 27.3,
     "max_risk": 2,
-    "remainder_l": 333.1
+    "remainder_l": 342.7
   },
   {
     "mode": "безопасный",
     "config": "без поддува",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 43.6,
-    "max_risk": 2,
-    "remainder_l": 326.4
+    "time_h": 1.15,
+    "fuel_l": 35.6,
+    "max_risk": 1,
+    "remainder_l": 334.4
   },
   {
     "mode": "быстрый",
     "config": "с поддувом",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 46.4,
+    "time_h": 0.55,
+    "fuel_l": 33.9,
     "max_risk": 2,
-    "remainder_l": 323.6,
+    "remainder_l": 336.1,
     "_optional": "★ для максимального балла"
   },
   {
     "mode": "экономичный",
     "config": "с поддувом",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 35.2,
+    "time_h": 0.87,
+    "fuel_l": 35.1,
     "max_risk": 2,
-    "remainder_l": 334.8,
+    "remainder_l": 334.9,
     "_optional": "★ для максимального балла"
   },
   {
     "mode": "кратчайший",
     "config": "с поддувом",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 41.3,
+    "time_h": 0.65,
+    "fuel_l": 30.6,
     "max_risk": 2,
-    "remainder_l": 328.7,
+    "remainder_l": 339.4,
     "_optional": "★ для максимального балла"
   },
   {
     "mode": "безопасный",
     "config": "с поддувом",
     "route": "Дивногорск → Бирюса",
-    "time_h": 0.72,
-    "fuel_l": 48.8,
-    "max_risk": 2,
-    "remainder_l": 321.2,
+    "time_h": 1.15,
+    "fuel_l": 39.9,
+    "max_risk": 1,
+    "remainder_l": 330.1,
     "_optional": "★ для максимального балла"
   }
 ]
